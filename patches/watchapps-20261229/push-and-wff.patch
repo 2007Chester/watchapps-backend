@@ -1,0 +1,182 @@
+--- a/app/Http/Controllers/UploadController.php
++++ b/app/Http/Controllers/UploadController.php
+@@ -16,7 +16,8 @@
+     public function store(Request $request)
+     {
+-        $request->validate(['type' => 'nullable|string|not_in:push_notification'], [
+-            'type.not_in' => 'Watch Apps автоматически создаёт изображение уведомления.',
+-        ]);
++        $request->validate(['type' => 'nullable|string']);
++        if ($request->input('type') === 'push_notification') {
++            $request->validate(['file' => 'required|image|mimes:jpeg,png,webp|max:5120|dimensions:max_width=4096,max_height=4096']);
++        }
+
+         // Логируем информацию о запросе для отладки
+@@ -110,4 +111,8 @@
+         $baseName = pathinfo($file->getClientOriginalName(), PATHINFO_FILENAME);
+         $extension = $file->getClientOriginalExtension();
++        if ($request->input("type") === "push_notification") {
++            $baseName = bin2hex(random_bytes(16));
++            $extension = $file->guessExtension();
++        }
+         $timestamp = time();
+         $filename = $timestamp.'_'.$baseName.'.'.$extension;
+--- a/app/Http/Controllers/WatchfaceController.php
++++ b/app/Http/Controllers/WatchfaceController.php
+@@ -53,4 +53,17 @@
+     }
+
++    private function validatePushUpload(Request $request, int $id): void
++    {
++        $upload = Upload::where('user_id', $request->user()->id)->findOrFail($id);
++        $path = Storage::disk('public')->path('uploads/'.basename($upload->filename));
++        $info = is_file($path) ? @getimagesize($path) : false;
++        if (! $info || ! in_array($info[2], [IMAGETYPE_JPEG, IMAGETYPE_PNG, IMAGETYPE_WEBP], true)
++            || max($info[0], $info[1]) > 4096 || filesize($path) > 5242880) {
++            throw \Illuminate\Validation\ValidationException::withMessages([
++                'file' => 'Выберите JPEG, PNG или WebP до 5 МБ и до 4096 пикселей по каждой стороне.',
++            ]);
++        }
++    }
++
+     private function invalidatePreviewCache(): void
+     {
+@@ -341,5 +354,5 @@
+             'files' => 'required|array',
+             'files.*.upload_id' => 'required|integer|exists:uploads,id',
+-            'files.*.type' => 'required|in:icon,banner,screenshot,watch_screenshot,aod_screenshot,apk,wff,preview_video',
++            'files.*.type' => 'required|in:icon,banner,screenshot,watch_screenshot,aod_screenshot,apk,wff,preview_video,push_notification',
+             'files.*.sort_order' => 'nullable|integer|min:0',
+             'files.*.locale' => 'nullable|in:ru,en,de,it,es,fr',
+@@ -360,4 +373,10 @@
+         }
+
++        foreach ($data['files'] as $entry) {
++            if ($entry['type'] === 'push_notification') {
++                $this->validatePushUpload($request, (int) $entry['upload_id']);
++            }
++        }
++
+         try {
+             $this->service->attachFiles($watchface, $data['files']);
+@@ -1146,8 +1165,4 @@
+         }
+
+-        if ($file->type === 'push_notification') {
+-            return response()->json(['message' => 'Архивное изображение уведомления доступно только для чтения.'], 422);
+-        }
+-
+         // Нельзя удалить последний файл пакета (apk/wff) — должен оставаться хотя бы один
+         if (in_array($file->type, ['apk', 'wff'], true)) {
+@@ -1245,6 +1260,9 @@
+         }
+
+-        if ($file->type === 'push_notification') {
+-            return response()->json(['message' => 'Архивное изображение уведомления доступно только для чтения.'], 422);
++        if (($data['type'] ?? $file->type) === 'push_notification') {
++            $this->validatePushUpload($request, (int) $data['upload_id']);
++            if ((int) $file->upload_id === (int) $data['upload_id']) {
++                return response()->json(['success' => true, 'file' => $file]);
++            }
+         }
+
+--- a/app/Services/NotificationService.php
++++ b/app/Services/NotificationService.php
+@@ -2167,5 +2167,8 @@
+
+     /**
+-     * Для новых уведомлений используем общий шаблон, сохраняя архивные файлы в карточке.
++     * URL изображения для push/email:
++     * 1) отдельная картинка push_notification;
++     * 2) иначе баннер с иконкой циферблата в экране часов на шаблоне;
++     * 3) иначе icon → banner → screenshot → watch_screenshot.
+      * Сборка URL через config (корректно в artisan/cron без HTTP-запроса).
+      */
+@@ -2175,4 +2178,17 @@
+         $files = $watchface->files ?? collect();
+
++        $pushFiles = \App\Support\WatchfaceLocale::pickLocalizedFiles($files, 'push_notification', \App\Support\WatchfaceLocale::DEFAULT);
++        $pushFile = $pushFiles->first();
++        if ($pushFile) {
++            // Только реальный файл на диске: иначе после «удаления» в UI запись/URL
++            // могли остаться и уведомления продолжали слать старую картинку.
++            $fromUpload = $this->buildWatchfaceFileImageUrlFromUpload($pushFile);
++            $normalized = $this->normalizePushImageUrl($fromUpload);
++            if ($normalized) {
++                return $normalized;
++            }
++        }
++
++        // Нет картинки для уведомлений — собираем баннер с иконкой в циферблате часов.
+         try {
+             $composed = $this->pushBannerComposer->composeForWatchface($watchface);
+--- a/app/Services/PushNotificationBannerComposer.php
++++ b/app/Services/PushNotificationBannerComposer.php
+@@ -9,5 +9,5 @@
+ /**
+  * Собирает баннер для push/мессенджеров: иконка циферблата вставляется
+- * в чёрный экран часов на общем шаблоне Watch Apps.
++ * в чёрный экран часов на шаблоне, если отдельной картинки push_notification нет.
+  */
+ class PushNotificationBannerComposer
+--- a/app/Services/WatchfaceService.php
++++ b/app/Services/WatchfaceService.php
+@@ -152,12 +152,9 @@
+                 continue;
+             }
+-            if ($file['type'] === 'push_notification') {
+-                throw ValidationException::withMessages(['files' => 'Watch Apps автоматически создаёт изображение уведомления.']);
+-            }
+             $keepUploadsByType[$file['type']][] = (int) $file['upload_id'];
+         }
+
+         DB::transaction(function () use ($watchface, $files, &$filesToNormalize, $keepUploadsByType) {
+-            $singleFileTypes = ['icon', 'banner', 'preview_video', 'wff'];
++            $singleFileTypes = ['icon', 'banner', 'preview_video', 'push_notification', 'wff'];
+             $removedTypes = [];
+
+@@ -182,7 +179,12 @@
+                         $watchface,
+                         $effectiveType,
+-                        $keepUploadsByType[$effectiveType] ?? []
++                        $keepUploadsByType[$effectiveType] ?? [],
++                        $effectiveType === 'push_notification'
++                            ? WatchfaceLocale::normalizeLocale($file['locale'] ?? null)
++                            : null
+                     );
+-                    $removedTypes[] = $effectiveType;
++                    if ($effectiveType !== 'push_notification') {
++                        $removedTypes[] = $effectiveType;
++                    }
+                 }
+
+@@ -476,5 +478,5 @@
+      * Удаляем старые файлы указанного типа вместе с загрузками
+      */
+-    private function removeExistingFilesOfType(Watchface $watchface, string $type, array $keepUploadIds = []): void
++    private function removeExistingFilesOfType(Watchface $watchface, string $type, array $keepUploadIds = [], ?string $locale = null): void
+     {
+         $query = WatchfaceFile::where('watchface_id', $watchface->id)
+@@ -482,4 +484,12 @@
+             ->with('upload');
+
++        if ($type === 'push_notification') {
++            if ($locale) {
++                $query->where('locale', $locale);
++            } else {
++                $query->whereNull('locale');
++            }
++        }
++
+         $existingFiles = $query->get();
+
+--- a/config/wff_preview.php
++++ b/config/wff_preview.php
+@@ -4,5 +4,5 @@
+     // Explicit opt-in. The dedicated worker must run on Linux with a private job directory.
+     'renderer' => env('WFF_PREVIEW_CLI', is_file('/opt/watchapps-wff/enabled')
+-        ? '/opt/watchapps-wff/1.1.0/wff-render-v1' : null),
+-    'version' => '1.1.0',
++        ? '/opt/watchapps-wff/1.1.1/wff-render-v1' : null),
++    'version' => '1.1.1',
+ ];
