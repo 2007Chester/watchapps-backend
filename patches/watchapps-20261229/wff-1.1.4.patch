@@ -1,0 +1,297 @@
+--- a/app/Services/BroadcastIcon.php
++++ b/app/Services/BroadcastIcon.php
+@@ -14,8 +14,38 @@
+
+     public const SUFFIX = '.watch-v3.';
+
++    public static function customImage(Watchface $watchface): ?string
++    {
++        if (! $watchface->exists && ! $watchface->relationLoaded('files')) {
++            return null;
++        }
++        $watchface->loadMissing('files.upload');
++        $file = \App\Support\WatchfaceLocale::pickLocalizedFiles(
++            $watchface->files, 'push_notification', \App\Support\WatchfaceLocale::DEFAULT
++        )->first();
++        $upload = $file?->upload;
++        if (! $upload) {
++            return null;
++        }
++        $disk = Storage::disk('public');
++        foreach ([$upload->filename, $upload->optimized_filename, $upload->thumbnail_filename] as $name) {
++            if (! $name || basename($name) !== $name || ! preg_match('/\.(jpe?g|png|webp)$/iD', $name)) {
++                continue;
++            }
++            $path = $disk->path('uploads/'.$name);
++            if (is_file($path) && ! is_link($path) && filesize($path) && @getimagesize($path)) {
++                return $name;
++            }
++        }
++
++        return null;
++    }
++
+     public static function email(Watchface $watchface, ?string $fallback): ?string
+     {
++        if ($name = self::customImage($watchface)) {
++            return Storage::disk('public')->url('uploads/'.$name);
++        }
+         $gif = self::gif($watchface);
+
+         return $gif ? Storage::disk('public')->url(self::DIR.basename($gif)) : $fallback;
+@@ -39,6 +69,10 @@
+             return null;
+         }
+
++        if (self::customImage($watchface)) {
++            return null;
++        }
++
+         $suffix = self::SUFFIX.$ext;
+         $key = "broadcast-icon:$name$suffix";
+         try {
+--- a/app/Services/NotificationService.php
++++ b/app/Services/NotificationService.php
+@@ -2655,6 +2655,9 @@
+      */
+     private function getVkImagePath(Watchface $watchface): ?string
+     {
++        if ($custom = BroadcastIcon::customImage($watchface)) {
++            return Storage::disk('public')->path('uploads/'.$custom);
++        }
+         $files = $watchface->files ?? collect();
+
+         try {
+--- a/app/Services/WatchfacePackageAssetExtractor.php
++++ b/app/Services/WatchfacePackageAssetExtractor.php
+@@ -3,7 +3,9 @@
+ namespace App\Services;
+
+ use App\Models\Upload;
++use Illuminate\Support\Facades\Cache;
+ use Illuminate\Support\Facades\Storage;
++use Symfony\Component\Process\Process;
+ use Intervention\Image\Drivers\Gd\Driver;
+ use Intervention\Image\ImageManager;
+
+@@ -16,9 +18,6 @@
+
+     public const AOD_SIZE = 450;
+
+-    /** Минимальный размер PNG AOD (байты) — отсекает заглушки вроде wfs_aod_no_* (~300 B). */
+-    private const AOD_MIN_BYTES = 500;
+-
+     /**
+      * @return array{icon: ?array{upload_id: int, url: string, source: string}, aod: ?array{upload_id: int, url: string, source: string}}
+      */
+@@ -43,7 +42,6 @@
+         try {
+             $entries = $this->collectImageEntries($zip);
+             $iconEntry = $extractIcon ? $this->pickIconEntry($entries) : null;
+-            $aodEntry = $extractAod ? $this->pickAodEntry($entries) : null;
+
+             if ($iconEntry !== null) {
+                 $binary = $zip->getFromIndex($iconEntry['index']);
+@@ -64,30 +62,22 @@
+                     }
+                 }
+             }
+-
+-            if ($aodEntry !== null) {
+-                $binary = $zip->getFromIndex($aodEntry['index']);
+-                if (is_string($binary) && $binary !== '') {
+-                    $normalized = $this->normalizeSquarePng($binary, self::AOD_SIZE);
+-                    if ($normalized !== null) {
+-                        $upload = $this->storePngUpload(
+-                            $normalized,
+-                            $userId,
+-                            'aod_from_package.png',
+-                            'pkg_aod_'
+-                        );
+-                        $result['aod'] = [
+-                            'upload_id' => $upload->id,
+-                            'url' => $urlResolver($upload->filename),
+-                            'source' => $aodEntry['name'],
+-                        ];
+-                    }
+-                }
+-            }
+         } finally {
+             $zip->close();
+         }
+
++        if ($extractAod) {
++            $png = $this->renderAmbient($packagePath);
++            if ($png !== null) {
++                $upload = $this->storePngUpload($png, $userId, 'aod_from_package.png', 'pkg_aod_');
++                $result['aod'] = [
++                    'upload_id' => $upload->id,
++                    'url' => $urlResolver($upload->filename),
++                    'source' => 'WFF_AMBIENT',
++                ];
++            }
++        }
++
+         return $result;
+     }
+
+@@ -149,39 +139,63 @@
+         return null;
+     }
+
+-    /**
+-     * @param  list<array{index: int, name: string, basename: string, size: int}>  $entries
+-     * @return array{index: int, name: string, basename: string, size: int}|null
+-     */
+-    private function pickAodEntry(array $entries): ?array
++    // A named drawable may be a digit, overlay or hand. Only accept a verified
++    // full AMBIENT scene. The optional lookup must never break icon extraction.
++    private function renderAmbient(string $path): ?string
+     {
+-        $candidates = [];
+-        foreach ($entries as $entry) {
+-            $base = $entry['basename'];
+-            if ($entry['size'] < self::AOD_MIN_BYTES) {
+-                continue;
+-            }
+-            // Заглушка «без AOD» и фоны bgaod — не полноценный скриншот
+-            if (str_contains($base, 'aod_no') || str_contains($base, 'bgaod') || str_contains($base, 'bg_aod')) {
+-                continue;
+-            }
+-            if (
+-                str_contains($base, 'aod')
+-                || str_contains($base, 'ambient')
+-                || str_contains($base, 'always_on')
+-                || str_contains($base, 'always-on')
+-            ) {
+-                $candidates[] = $entry;
+-            }
+-        }
+-
+-        if ($candidates === []) {
++        $cli = config('wff_preview.renderer');
++        if (! $cli || ! is_file($cli) || is_link($path) || filesize($path) > 48 * 1048576) {
+             return null;
+         }
++        try {
++            $sha = hash_file('sha256', $path);
++            $key = 'wff-aod:'.config('wff_preview.version').':'.$sha;
++            $png = Cache::get($key);
++            if (is_string($png)) {
++                return $png ?: null;
++            }
+
+-        usort($candidates, static fn ($a, $b) => $b['size'] <=> $a['size']);
++            return Cache::lock('wff-aod:worker', 18)->get(function () use ($path, $cli, $sha, $key) {
++                $dir = storage_path('app/private/aod-'.bin2hex(random_bytes(16)));
++                if (! mkdir($dir, 0700, true)) {
++                    return null;
++                }
++                $out = $dir.'/ambient.png';
++                try {
++                    $process = new Process(['/usr/bin/env', '-i', 'PATH=/usr/bin:/bin', 'WFF_REQUIRE_SANDBOX=1',
++                        '/usr/bin/python3', '-I', '-B', $cli, '--ambient', '--input', $path, '--output', $out], $dir);
++                    $exit = $process->setTimeout(12)->run();
++                    $meta = json_decode($process->getOutput(), true);
++                    if ($exit !== 0 || ($meta['mode'] ?? '') !== 'ambient'
++                        || ($meta['version'] ?? '') !== config('wff_preview.version')
++                        || ($meta['sha256'] ?? '') !== $sha || ! is_file($out) || is_link($out)
++                        || filesize($out) > 1048576 || hash_file('sha256', $out) !== ($meta['output_sha256'] ?? '')) {
++                        if (in_array($exit, [2, 3, 4], true)) {
++                            Cache::put($key, '', 300);
++                        }
+
+-        return $candidates[0];
++                        return null;
++                    }
++                    $info = getimagesize($out);
++                    if (! $info || $info[0] !== self::AOD_SIZE || $info[1] !== self::AOD_SIZE || $info[2] !== IMAGETYPE_PNG) {
++                        return null;
++                    }
++                    $png = file_get_contents($out);
++                    Cache::put($key, $png, 600);
++
++                    return $png;
++                } finally {
++                    if (is_file($out)) {
++                        unlink($out);
++                    }
++                    rmdir($dir);
++                }
++            }) ?: null;
++        } catch (\Throwable $e) {
++            \Log::warning('Ambient preview unavailable', ['exception' => $e::class]);
++
++            return null;
++        }
+     }
+
+     private function normalizeSquarePng(string $binary, int $size): ?string
+--- a/config/wff_preview.php
++++ b/config/wff_preview.php
+@@ -3,6 +3,6 @@
+ return [
+     // Explicit opt-in. The dedicated worker must run on Linux with a private job directory.
+     'renderer' => env('WFF_PREVIEW_CLI', is_file('/opt/watchapps-wff/enabled')
+-        ? '/opt/watchapps-wff/1.1.3/wff-render-v1' : null),
+-    'version' => '1.1.3',
++        ? '/opt/watchapps-wff/1.1.4/wff-render-v1' : null),
++    'version' => '1.1.4',
+ ];
+--- a/tests/Feature/ExtractWatchfaceAssetsTest.php
++++ b/tests/Feature/ExtractWatchfaceAssetsTest.php
+@@ -14,7 +14,7 @@
+ {
+     use RefreshDatabase;
+
+-    public function test_extracts_icon_and_aod_from_package(): void
++    public function test_extracts_icon_but_never_uses_an_aod_layer_as_a_screenshot(): void
+     {
+         Storage::fake('public');
+
+@@ -41,8 +41,43 @@
+         $response->assertOk()->assertJsonPath('success', true);
+         $this->assertIsInt($response->json('icon.upload_id'));
+         $this->assertNotEmpty($response->json('icon.url'));
+-        $this->assertIsInt($response->json('aod.upload_id'));
+-        $this->assertNotEmpty($response->json('aod.url'));
++        $this->assertNull($response->json('aod'));
++    }
++
++    public function test_ambient_scene_is_rendered_and_respects_opt_out(): void
++    {
++        if (! is_file((string) config('wff_preview.renderer'))) {
++            $this->markTestSkipped('Requires installed WFF renderer');
++        }
++        Storage::fake('public');
++        $developer = User::factory()->create();
++        UserRole::create(['user_id' => $developer->id, 'role' => 'developer']);
++        Sanctum::actingAs($developer);
++        $disk = Storage::disk('public');
++        $disk->put('uploads/test.apk', $this->buildTestPackageZip());
++        $path = $disk->path('uploads/test.apk');
++        $zip = new \ZipArchive;
++        $zip->open($path);
++        $zip->addFromString('AndroidManifest.xml', 'fixture');
++        $zip->addFromString('resources.arsc', 'fixture');
++        $zip->addFromString('res/raw/watchface.xml', '<WatchFace width="450" height="450"><Scene>'
++            .'<PartImage width="450" height="450"><Variant mode="AMBIENT" target="alpha" value="0"/>'
++            .'<Image resource="preview"/></PartImage><DigitalClock width="450" height="450">'
++            .'<TimeText format="hh:mm" width="450" height="450"><Font family="SYNC_TO_DEVICE" size="64"/>'
++            .'</TimeText></DigitalClock></Scene></WatchFace>');
++        $zip->close();
++        $upload = Upload::create(['user_id' => $developer->id, 'filename' => 'test.apk',
++            'original_name' => 'face.apk', 'mime' => 'application/vnd.android.package-archive', 'size' => filesize($path)]);
++        $url = '/api/upload/extract-watchface-assets';
++        $this->postJson($url, ['upload_id' => $upload->id, 'extract_aod' => false])->assertOk()->assertJsonPath('aod', null);
++        $response = $this->postJson($url, ['upload_id' => $upload->id])->assertOk()->assertJsonPath('aod.source', 'WFF_AMBIENT');
++        $aod = Upload::findOrFail($response->json('aod.upload_id'));
++        $this->assertEquals($developer->id, $aod->user_id);
++        $image = imagecreatefrompng($disk->path('uploads/'.$aod->filename));
++        $this->assertSame([450, 450], [imagesx($image), imagesy($image)]);
++        $this->assertSame(0, imagecolorat($image, 10, 10));
++        Sanctum::actingAs(User::factory()->create());
++        $this->postJson($url, ['upload_id' => $upload->id])->assertForbidden();
+     }
+
+     public function test_skips_tiny_aod_no_placeholder(): void
