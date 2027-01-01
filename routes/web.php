@@ -1,5 +1,6 @@
 <?php
 
+use App\Http\Controllers\ShowcaseShareController;
 use Illuminate\Support\Facades\Route;
 use Laravel\Sanctum\Http\Controllers\CsrfCookieController;
 
@@ -63,3 +64,25 @@ Route::get('/', function () {
 // Sanctum CSRF cookie route for SPA authentication
 Route::get('/sanctum/csrf-cookie', [CsrfCookieController::class, 'show']);
 
+// Короткие ссылки шаринга обзоров (OG для Telegram — без Next.js / session)
+$shareMw = [
+    \Illuminate\Cookie\Middleware\EncryptCookies::class,
+    \Illuminate\Cookie\Middleware\AddQueuedCookiesToResponse::class,
+    \Illuminate\Session\Middleware\StartSession::class,
+    \Illuminate\View\Middleware\ShareErrorsFromSession::class,
+    \Illuminate\Foundation\Http\Middleware\ValidateCsrfToken::class,
+];
+
+// /t/{id} — актуальный путь шаринга; /p /o /s — алиасы
+foreach (['t', 'p', 'o', 's'] as $prefix) {
+    Route::get('/'.$prefix.'/{id}', [ShowcaseShareController::class, 'show'])
+        ->whereNumber('id')
+        ->withoutMiddleware($shareMw);
+}
+
+Route::get('/p/{id}.jpg', [ShowcaseShareController::class, 'image'])
+    ->whereNumber('id')
+    ->withoutMiddleware($shareMw);
+Route::get('/t/{id}.jpg', [ShowcaseShareController::class, 'image'])
+    ->whereNumber('id')
+    ->withoutMiddleware($shareMw);

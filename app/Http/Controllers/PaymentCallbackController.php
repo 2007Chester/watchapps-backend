@@ -3,13 +3,24 @@
 namespace App\Http\Controllers;
 
 use App\Models\TinkoffCallback;
-use App\Models\WatchfaceSale;
+use App\Models\User;
 use App\Models\Watchface;
+use App\Models\WatchfaceSale;
+use App\Services\BonusService;
+use App\Services\TinkoffPaymentService;
+use App\Support\DeveloperSaleTelegramNotifier;
+use App\Support\WatchfacePricing;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 
 class PaymentCallbackController extends Controller
 {
+    public function __construct(
+        private TinkoffPaymentService $tinkoffPaymentService,
+        private BonusService $bonusService
+    ) {}
+
     /**
      * Приём callback от Тинькофф по протоколу HTTP.
      * URL: /api/payments/tinkoff/callback
@@ -17,6 +28,34 @@ class PaymentCallbackController extends Controller
     public function tinkoff(Request $request)
     {
         $payload = $request->all();
+
+        // Получаем реальный IP клиента (учитываем reverse proxy)
+        $clientIp = $this->getRealClientIp($request);
+
+        // ЗАЩИТА: Блокируем локальные запросы ТОЛЬКО если это действительно локальный запрос
+        // (не через proxy от внешнего источника)
+        $localIps = ['127.0.0.1', '::1', 'localhost'];
+        $isLocalRequest = in_array($clientIp, $localIps, true);
+
+        // Проверяем заголовки proxy - если есть X-Forwarded-For, значит это внешний запрос через proxy
+        $forwardedFor = $request->header('X-Forwarded-For');
+        $realIp = $request->header('X-Real-IP');
+        $isThroughProxy = ! empty($forwardedFor) || ! empty($realIp);
+
+        // Блокируем только если это локальный запрос БЕЗ proxy заголовков
+        if ($isLocalRequest && ! $isThroughProxy) {
+            Log::warning('Tinkoff callback: blocked direct local request', [
+                'ip' => $clientIp,
+                'order_id' => $payload['OrderId'] ?? $payload['orderId'] ?? null,
+                'status' => $payload['Status'] ?? $payload['status'] ?? null,
+                'headers' => [
+                    'x-forwarded-for' => $forwardedFor,
+                    'x-real-ip' => $realIp,
+                ],
+            ]);
+
+            return response('OK', 403)->header('Content-Type', 'text/plain; charset=utf-8');
+        }
 
         $token = $payload['Token'] ?? $payload['token'] ?? null;
         $expectedToken = $this->generateTinkoffToken($payload);
@@ -37,30 +76,78 @@ class PaymentCallbackController extends Controller
             'ip' => $request->ip(),
         ]);
 
-        if (!$tokenValid) {
+        if (! $tokenValid) {
             Log::warning('Tinkoff callback: invalid token', [
                 'order_id' => $callback->order_id,
                 'payment_id' => $callback->payment_id,
+                'ip' => $clientIp,
             ]);
         }
 
         $normalizedStatus = strtoupper((string) ($callback->status ?? ''));
-        $refundStatuses = ['CANCELED', 'CANCELLED', 'REVERSED', 'PARTIAL_REVERSED', 'REFUNDED'];
-        $successStatuses = ['CONFIRMED', 'AUTHORIZED', 'AUTHORIZED_AND_CONFIRM'];
 
-        // Если подпись валидна — фиксируем покупку или отмену
+        // Важно: поле Success в callback'е Тинькофф не используем как признак успешной оплаты.
+        // Фиксируем покупку только по финальному статусу, иначе возможны ложные "покупки" при REJECTED/ошибках.
+        $successStatuses = ['CONFIRMED', 'AUTHORIZED_AND_CONFIRM'];
+        $failStatuses = ['REJECTED', 'DEADLINE_EXPIRED'];
+        $refundStatuses = ['CANCELED', 'CANCELLED', 'REVERSED', 'PARTIAL_REVERSED', 'REFUNDED'];
+        // Для VIP Recurrent родительский платёж иногда приходит как AUTHORIZED
+        $vipSuccessStatuses = ['CONFIRMED', 'AUTHORIZED_AND_CONFIRM', 'AUTHORIZED'];
+
+        // КРИТИЧЕСКАЯ ЗАЩИТА: Обрабатываем callback ТОЛЬКО если подпись валидна
         if ($tokenValid) {
-            if ($callback->success || in_array($normalizedStatus, $successStatuses, true)) {
-                $this->storeSaleFromOrderId($callback->order_id, $callback->amount);
+            $orderId = (string) ($callback->order_id ?? '');
+            $isVipOrder = str_starts_with($orderId, 'vip-');
+            $okStatuses = $isVipOrder ? $vipSuccessStatuses : $successStatuses;
+
+            if (in_array($normalizedStatus, $okStatuses, true)) {
+                if ($isVipOrder) {
+                    $rebillId = $payload['RebillId'] ?? $payload['rebillId'] ?? null;
+                    app(\App\Services\VipSubscriptionService::class)->handlePaymentSuccess(
+                        $orderId,
+                        $callback->payment_id ? (string) $callback->payment_id : null,
+                        $rebillId ? (string) $rebillId : null,
+                        $callback->amount !== null ? (int) $callback->amount : null
+                    );
+                } else {
+                    $this->storeSaleFromOrderId($callback->order_id, $callback->amount);
+                }
             } elseif (in_array($normalizedStatus, $refundStatuses, true)) {
-                $this->removeSaleFromOrderId($callback->order_id);
+                // ДОПОЛНИТЕЛЬНАЯ ЗАЩИТА: Логируем возвраты для мониторинга
+                Log::warning('Tinkoff callback: refund received', [
+                    'order_id' => $callback->order_id,
+                    'status' => $normalizedStatus,
+                    'ip' => $clientIp,
+                    'payment_id' => $callback->payment_id,
+                ]);
+                if ($isVipOrder) {
+                    app(\App\Services\VipSubscriptionService::class)->handlePaymentRefund(
+                        (string) $callback->order_id,
+                        $normalizedStatus
+                    );
+                } else {
+                    $this->markSaleAsRefunded($callback->order_id, $normalizedStatus);
+                }
+            } elseif (in_array($normalizedStatus, $failStatuses, true)) {
+                Log::info('Tinkoff callback finished with fail status', [
+                    'order_id' => $callback->order_id,
+                    'status' => $normalizedStatus,
+                ]);
+            }
+        } else {
+            // Логируем невалидные callback с подозрительными статусами
+            if (in_array($normalizedStatus, $refundStatuses, true)) {
+                Log::error('Tinkoff callback: BLOCKED refund with invalid token', [
+                    'order_id' => $callback->order_id,
+                    'status' => $normalizedStatus,
+                    'ip' => $clientIp,
+                    'payment_id' => $callback->payment_id,
+                ]);
             }
         }
 
-        return response()->json([
-            'success' => $tokenValid,
-            'token_valid' => $tokenValid,
-        ]);
+        // eacq: на NotificationURL нужен HTTP 200 и тело ровно «OK» (text/plain).
+        return response('OK', 200)->header('Content-Type', 'text/plain; charset=utf-8');
     }
 
     /**
@@ -77,7 +164,7 @@ class PaymentCallbackController extends Controller
             ->orderByDesc('id')
             ->first();
 
-        if (!$callback) {
+        if (! $callback) {
             return response()->json([
                 'success' => true,
                 'data' => null,
@@ -109,67 +196,32 @@ class PaymentCallbackController extends Controller
         ]);
 
         $orderId = $request->string('order_id');
+        $amount = $request->integer('amount') ?: null;
 
-        $record = TinkoffCallback::where('order_id', $orderId)
-            ->whereNotNull('payment_id')
-            ->orderByDesc('id')
-            ->first();
+        $result = $this->tinkoffPaymentService->refund($orderId, $amount);
 
-        if (!$record || !$record->payment_id) {
+        if (! $result['success']) {
             return response()->json([
                 'success' => false,
-                'message' => 'PaymentId не найден для этого order_id',
-            ], 404);
+                'message' => $result['message'] ?? 'Не удалось выполнить возврат',
+                'details' => $result['details'] ?? null,
+                'error_code' => $result['error_code'] ?? null,
+            ], $result['code'] ?? 422);
         }
 
-        $terminalKey = config('services.tinkoff.terminal_key');
-        $password = config('services.tinkoff.password');
-
-        if (!$terminalKey || !$password) {
-            return response()->json([
-                'success' => false,
-                'message' => 'Tinkoff не настроен (TerminalKey/Password)',
-            ], 500);
+        // Помечаем покупку / VIP как возвращённые
+        if (str_starts_with((string) $orderId, 'vip-')) {
+            app(\App\Services\VipSubscriptionService::class)->handlePaymentRefund(
+                (string) $orderId,
+                'MANUAL_REFUND'
+            );
+        } else {
+            $this->markSaleAsRefunded($orderId, 'MANUAL_REFUND');
         }
-
-        $amount = $request->integer('amount') ?: $record->amount;
-        $payload = [
-            'TerminalKey' => $terminalKey,
-            'PaymentId' => $record->payment_id,
-        ];
-
-        if ($amount) {
-            $payload['Amount'] = (int) $amount;
-        }
-
-        $payload['Token'] = $this->generateSimpleToken($payload, $password);
-
-        try {
-            $url = $amount ? 'https://securepay.tinkoff.ru/v2/Refund' : 'https://securepay.tinkoff.ru/v2/Cancel';
-            $resp = \Illuminate\Support\Facades\Http::timeout(10)->post($url, $payload);
-        } catch (\Throwable $e) {
-            return response()->json([
-                'success' => false,
-                'message' => 'Ошибка запроса к Тинькофф: ' . $e->getMessage(),
-            ], 500);
-        }
-
-        $data = $resp->json();
-        if (!$resp->successful() || empty($data['Success'])) {
-            return response()->json([
-                'success' => false,
-                'message' => $data['Message'] ?? 'Тинькофф вернул ошибку',
-                'details' => $data['Details'] ?? null,
-                'error_code' => $data['ErrorCode'] ?? null,
-            ], 422);
-        }
-
-        // Удаляем покупку у пользователя
-        $this->removeSaleFromOrderId($orderId);
 
         return response()->json([
             'success' => true,
-            'data' => $data,
+            'data' => $result['data'] ?? null,
         ]);
     }
 
@@ -184,13 +236,19 @@ class PaymentCallbackController extends Controller
         ]);
 
         $user = $request->user();
-        if (!$user) {
+        if (! $user) {
             return response()->json(['success' => false, 'message' => 'Auth required'], 401);
         }
 
-        $orderId = $request->string('order_id');
+        $orderId = (string) $request->string('order_id');
+
+        // VIP-подписка конструктора
+        if (str_starts_with($orderId, 'vip-')) {
+            return $this->confirmVipOrder($request, $user, $orderId);
+        }
+
         $parsed = $this->parseOrderId($orderId);
-        if (!$parsed) {
+        if (! $parsed) {
             return response()->json(['success' => false, 'message' => 'Invalid OrderId'], 422);
         }
 
@@ -198,15 +256,124 @@ class PaymentCallbackController extends Controller
             return response()->json(['success' => false, 'message' => 'Order does not belong to this user'], 403);
         }
 
-        WatchfaceSale::firstOrCreate(
-            [
-                'watchface_id' => $parsed['watchface_id'],
-                'user_id' => $user->id,
-            ],
-            [
-                'price' => $this->resolveAmountRub($parsed['watchface_id'], $orderId, $parsed['amount']),
-                'currency' => 'RUB',
-            ]
+        // Проверяем, что по этому order_id есть успешный callback от Тинькофф
+        $callback = TinkoffCallback::where('order_id', $orderId)
+            ->orderByDesc('id')
+            ->first();
+
+        // Подтверждаем покупку только по финальному успешному статусу.
+        $successStatuses = ['CONFIRMED', 'AUTHORIZED_AND_CONFIRM'];
+        $statusUpper = strtoupper((string) ($callback->status ?? ''));
+
+        if (! $callback || ! in_array($statusUpper, $successStatuses, true)) {
+            $alreadyStored = WatchfaceSale::active()
+                ->where('watchface_id', $parsed['watchface_id'])
+                ->where('user_id', $user->id)
+                ->exists();
+
+            if ($alreadyStored) {
+                return response()->json([
+                    'success' => true,
+                    'message' => 'Оплата уже подтверждена',
+                ]);
+            }
+
+            // Fallback: запрашиваем статус у Тинькофф напрямую, если callback задержался
+            $state = $this->tinkoffPaymentService->getStateByOrderId($orderId);
+            if ($state['success'] ?? false) {
+                $stateStatus = strtoupper((string) ($state['status'] ?? ''));
+                if (in_array($stateStatus, $successStatuses, true)) {
+                    $stateAmount = isset($state['data']['Amount']) ? (int) $state['data']['Amount'] : null;
+                    $this->storeSaleFromOrderId($orderId, $stateAmount);
+
+                    return response()->json(['success' => true]);
+                }
+
+                $failStatuses = ['REJECTED', 'DEADLINE_EXPIRED'];
+                if (in_array($stateStatus, $failStatuses, true)) {
+                    return response()->json([
+                        'success' => false,
+                        'message' => 'Оплата отклонена: '.$stateStatus,
+                    ], 422);
+                }
+            }
+
+            return response()->json([
+                'success' => false,
+                'processing' => true,
+                'message' => 'Оплата обрабатывается, попробуйте обновить страницу через минуту.',
+            ], 202);
+        }
+
+        $this->storeSaleFromOrderId($orderId, $callback->amount);
+
+        return response()->json(['success' => true]);
+    }
+
+    /**
+     * Подтверждение VIP-платежа (родительский или Charge).
+     */
+    private function confirmVipOrder(Request $request, User $user, string $orderId)
+    {
+        $userIdFromOrder = null;
+        if (preg_match('/^vip-user-(\d+)-/', $orderId, $m)) {
+            $userIdFromOrder = (int) $m[1];
+        } elseif (preg_match('/^vip-charge-(\d+)-/', $orderId, $m)) {
+            $sub = \App\Models\VipSubscription::find((int) $m[1]);
+            $userIdFromOrder = $sub?->user_id;
+        }
+
+        if ($userIdFromOrder !== $user->id) {
+            return response()->json(['success' => false, 'message' => 'Order does not belong to this user'], 403);
+        }
+
+        $callback = TinkoffCallback::where('order_id', $orderId)
+            ->orderByDesc('id')
+            ->first();
+
+        $vipSuccessStatuses = ['CONFIRMED', 'AUTHORIZED_AND_CONFIRM', 'AUTHORIZED'];
+        $statusUpper = strtoupper((string) ($callback->status ?? ''));
+
+        if ($user->fresh()->isVip() && $callback && in_array($statusUpper, $vipSuccessStatuses, true)) {
+            return response()->json([
+                'success' => true,
+                'message' => 'VIP уже активен',
+            ]);
+        }
+
+        if (! $callback || ! in_array($statusUpper, $vipSuccessStatuses, true)) {
+            $state = $this->tinkoffPaymentService->getStateByOrderId($orderId);
+            if ($state['success'] ?? false) {
+                $stateStatus = strtoupper((string) ($state['status'] ?? ''));
+                if (in_array($stateStatus, $vipSuccessStatuses, true)) {
+                    $rebillId = $state['data']['RebillId'] ?? null;
+                    $stateAmount = isset($state['data']['Amount']) ? (int) $state['data']['Amount'] : null;
+                    $paymentId = isset($state['data']['PaymentId']) ? (string) $state['data']['PaymentId'] : ($callback->payment_id ?? null);
+                    app(\App\Services\VipSubscriptionService::class)->handlePaymentSuccess(
+                        $orderId,
+                        $paymentId,
+                        $rebillId ? (string) $rebillId : null,
+                        $stateAmount
+                    );
+
+                    return response()->json(['success' => true]);
+                }
+            }
+
+            return response()->json([
+                'success' => false,
+                'processing' => true,
+                'message' => 'Оплата обрабатывается, попробуйте обновить через минуту.',
+            ], 202);
+        }
+
+        $payload = is_array($callback->payload) ? $callback->payload : [];
+        $rebillId = $payload['RebillId'] ?? $payload['rebillId'] ?? null;
+        app(\App\Services\VipSubscriptionService::class)->handlePaymentSuccess(
+            $orderId,
+            $callback->payment_id ? (string) $callback->payment_id : null,
+            $rebillId ? (string) $rebillId : null,
+            $callback->amount !== null ? (int) $callback->amount : null
         );
 
         return response()->json(['success' => true]);
@@ -218,35 +385,169 @@ class PaymentCallbackController extends Controller
     private function storeSaleFromOrderId(?string $orderId, ?int $amount): void
     {
         $parsed = $this->parseOrderId($orderId, $amount);
-        if (!$parsed) {
+        if (! $parsed) {
             return;
         }
 
-        WatchfaceSale::updateOrCreate(
-            [
-                'watchface_id' => $parsed['watchface_id'],
-                'user_id' => $parsed['user_id'],
-            ],
-            [
-                'price' => $this->resolveAmountRub($parsed['watchface_id'], $orderId, $parsed['amount']),
-                'currency' => 'RUB',
-            ]
-        );
+        $watchface = Watchface::find($parsed['watchface_id']);
+        if (! $watchface) {
+            Log::warning('storeSaleFromOrderId: watchface not found', ['order_id' => $orderId, 'watchface_id' => $parsed['watchface_id']]);
+
+            return;
+        }
+
+        $amountRub = $this->resolveAmountRub($parsed['watchface_id'], $orderId, $parsed['amount']);
+        $bonusContext = $this->resolveOrderBonusContext($orderId);
+        $watchfacePrice = $this->resolveWatchfacePriceForOrder($watchface, $bonusContext);
+        $plannedSpendPoints = max(0, (int) ($bonusContext['planned_spend_points'] ?? 0));
+        $orderCashAmount = isset($bonusContext['cash_amount'])
+            ? round(max(0, (float) $bonusContext['cash_amount']), 2)
+            : round(max(0, $amountRub), 2);
+        $currency = WatchfacePricing::normalizeCurrency($bonusContext['currency'] ?? null)
+            ?: WatchfacePricing::DEFAULT_CURRENCY;
+        [$developerRevenue, $platformRevenue, $feePercent] = WatchfaceSale::calculateRevenueParts($orderCashAmount);
+
+        $sale = DB::transaction(function () use (
+            $orderId,
+            $parsed,
+            $watchface,
+            $developerRevenue,
+            $platformRevenue,
+            $feePercent,
+            $orderCashAmount,
+            $watchfacePrice,
+            $plannedSpendPoints,
+            $currency
+        ) {
+            $sale = WatchfaceSale::query()
+                ->where('order_id', $orderId)
+                ->lockForUpdate()
+                ->first();
+
+            // Важная защита: повторные/поздние callback для уже подтвержденной продажи
+            // не должны снова запускать бонусные операции.
+            if ($sale && $sale->confirmed_at) {
+                return $sale;
+            }
+
+            if (! $sale) {
+                $sale = WatchfaceSale::query()->create([
+                    'order_id' => $orderId,
+                    'bonus_spent_points' => $plannedSpendPoints > 0 ? $plannedSpendPoints : null,
+                    'watchface_id' => $parsed['watchface_id'],
+                    'user_id' => $parsed['user_id'],
+                    'developer_id' => $watchface->developer_id,
+                    'price' => $orderCashAmount,
+                    'currency' => $currency,
+                    'developer_revenue' => $developerRevenue,
+                    'platform_revenue' => $platformRevenue,
+                    'platform_fee_percent' => $feePercent,
+                    'confirmed_at' => now(),
+                ]);
+            } else {
+                $sale->forceFill([
+                    'watchface_id' => $parsed['watchface_id'],
+                    'user_id' => $parsed['user_id'],
+                    'developer_id' => $watchface->developer_id,
+                    'price' => $orderCashAmount,
+                    'currency' => $currency,
+                    'bonus_spent_points' => $plannedSpendPoints > 0 ? $plannedSpendPoints : null,
+                    'developer_revenue' => $developerRevenue,
+                    'platform_revenue' => $platformRevenue,
+                    'platform_fee_percent' => $feePercent,
+                    'confirmed_at' => now(),
+                ])->save();
+            }
+
+            $this->bonusService->applySpendForOrder(
+                (int) $parsed['user_id'],
+                $plannedSpendPoints,
+                sprintf('purchase:%s:spend', $orderId),
+                $orderId,
+                [
+                    'source' => 'payment_confirmation',
+                    'watchface_id' => (int) $parsed['watchface_id'],
+                    'watchface_price' => round($watchfacePrice, 2),
+                    'cash_amount' => round($orderCashAmount, 2),
+                ]
+            );
+
+            $emailVerified = User::query()
+                ->whereKey((int) $parsed['user_id'])
+                ->whereNotNull('email_verified_at')
+                ->exists();
+
+            if ($emailVerified) {
+                $this->bonusService->applyAccrualForOrder(
+                    (int) $parsed['user_id'],
+                    $orderCashAmount,
+                    sprintf('purchase:%s:accrual', $orderId),
+                    $orderId,
+                    [
+                        'source' => 'payment_confirmation',
+                        'watchface_id' => (int) $parsed['watchface_id'],
+                        'watchface_price' => round($watchfacePrice, 2),
+                        'cash_amount' => round($orderCashAmount, 2),
+                    ]
+                );
+            }
+
+            return $sale;
+        });
+
+        if ((float) $sale->price > 0) {
+            DeveloperSaleTelegramNotifier::dispatchIfNeeded($sale);
+        }
     }
 
     /**
-     * Удаление покупки при отмене/возврате.
+     * Помечаем покупку как возвращенную.
      */
-    private function removeSaleFromOrderId(?string $orderId): void
+    private function markSaleAsRefunded(?string $orderId, ?string $reason = null): void
     {
-        $parsed = $this->parseOrderId($orderId, null);
-        if (!$parsed) {
+        if (! $orderId) {
             return;
         }
 
-        WatchfaceSale::where('watchface_id', $parsed['watchface_id'])
-            ->where('user_id', $parsed['user_id'])
-            ->delete();
+        DB::transaction(function () use ($orderId, $reason) {
+            $sale = WatchfaceSale::query()
+                ->where('order_id', $orderId)
+                ->lockForUpdate()
+                ->first();
+
+            if (! $sale) {
+                $parsed = $this->parseOrderId($orderId, null);
+                if ($parsed) {
+                    $sale = WatchfaceSale::query()
+                        ->where('watchface_id', $parsed['watchface_id'])
+                        ->where('user_id', $parsed['user_id'])
+                        ->orderByDesc('id')
+                        ->lockForUpdate()
+                        ->first();
+                }
+            }
+
+            if (! $sale || $sale->refunded_at) {
+                return;
+            }
+
+            $this->bonusService->handleRefund(
+                (int) $sale->user_id,
+                (string) $orderId,
+                sprintf('refund:%s:return_spend', $orderId),
+                sprintf('refund:%s:reverse_accrual', $orderId),
+                [
+                    'source' => 'payment_refund',
+                    'reason' => $reason,
+                    'sale_id' => (int) $sale->id,
+                ]
+            );
+
+            $sale->forceFill([
+                'refunded_at' => now(),
+                'refund_reason' => $reason,
+            ])->save();
+        });
     }
 
     /**
@@ -254,12 +555,12 @@ class PaymentCallbackController extends Controller
      */
     private function parseOrderId(?string $orderId, ?int $amountCents = null): ?array
     {
-        if (!$orderId) {
+        if (! $orderId) {
             return null;
         }
 
         $matches = [];
-        if (!preg_match('/^wf-(\d+)-user-(\d+)-(\d+)$/', $orderId, $matches)) {
+        if (! preg_match('/^wf-(\d+)-user-(\d+)-(\d+)$/', $orderId, $matches)) {
             return null;
         }
 
@@ -278,6 +579,37 @@ class PaymentCallbackController extends Controller
     }
 
     /**
+     * Получить реальный IP клиента (учитывая reverse proxy)
+     */
+    private function getRealClientIp(Request $request): string
+    {
+        // Проверяем заголовки proxy в порядке приоритета
+        $headers = [
+            'X-Forwarded-For',
+            'X-Real-IP',
+            'CF-Connecting-IP', // Cloudflare
+            'True-Client-IP',
+            'X-Client-IP',
+        ];
+
+        foreach ($headers as $header) {
+            $value = $request->header($header);
+            if (! empty($value)) {
+                // X-Forwarded-For может содержать несколько IP через запятую
+                // Берем первый (клиентский)
+                $ips = explode(',', $value);
+                $ip = trim($ips[0]);
+                if (filter_var($ip, FILTER_VALIDATE_IP)) {
+                    return $ip;
+                }
+            }
+        }
+
+        // Если заголовков нет, возвращаем IP из request
+        return $request->ip() ?? '0.0.0.0';
+    }
+
+    /**
      * Генерация подписи Тинькофф согласно документации:
      * добавляем Password, сортируем по ключу, конкатенируем значения и хэшируем SHA-256.
      */
@@ -285,14 +617,14 @@ class PaymentCallbackController extends Controller
     {
         $password = config('services.tinkoff.password') ?? env('TINKOFF_PASSWORD');
 
-        if (!$password) {
+        if (! $password) {
             return null;
         }
 
         $data = [];
         foreach ($payload as $key => $value) {
-            // Токен из запроса не включаем в расчёт
-            if (strcasecmp($key, 'Token') === 0) {
+            // Токен из запроса не включаем в расчёт; вложенные объекты (DATA/Receipt) — тоже.
+            if (strcasecmp($key, 'Token') === 0 || is_array($value)) {
                 continue;
             }
             $data[$key] = is_bool($value) ? ($value ? 'true' : 'false') : (string) $value;
@@ -302,21 +634,6 @@ class PaymentCallbackController extends Controller
 
         ksort($data, SORT_STRING);
 
-        return hash('sha256', implode('', $data));
-    }
-
-    /**
-     * Упрощённый токен для Refund/Cancel.
-     */
-    private function generateSimpleToken(array $params, string $password): string
-    {
-        $data = $params;
-        unset($data['Token']);
-        $data['Password'] = $password;
-        ksort($data, SORT_STRING);
-        foreach ($data as $k => $v) {
-            $data[$k] = (string) $v;
-        }
         return hash('sha256', implode('', $data));
     }
 
@@ -336,11 +653,53 @@ class PaymentCallbackController extends Controller
             if ($cb && $cb->amount) {
                 return $cb->amount / 100;
             }
+
+            $initCb = TinkoffCallback::query()
+                ->where('order_id', $orderId)
+                ->where('status', 'INIT')
+                ->orderByDesc('id')
+                ->first();
+            $initPayload = (array) ($initCb?->payload ?? []);
+            if (isset($initPayload['cash_amount'])) {
+                return round((float) $initPayload['cash_amount'], 2);
+            }
         }
 
         // Фолбэк — цена watchface
         $wf = Watchface::find($watchfaceId);
+
         return $wf ? (float) $wf->price : 0.0;
     }
-}
 
+    private function resolveOrderBonusContext(?string $orderId): array
+    {
+        if (! $orderId) {
+            return [];
+        }
+
+        $callback = TinkoffCallback::query()
+            ->where('order_id', $orderId)
+            ->where('status', 'INIT')
+            ->orderByDesc('id')
+            ->first();
+
+        $payload = (array) ($callback?->payload ?? []);
+        $context = $payload['bonus_context'] ?? [];
+
+        return is_array($context) ? $context : [];
+    }
+
+    private function resolveWatchfacePriceForOrder(Watchface $watchface, array $bonusContext): float
+    {
+        if (isset($bonusContext['watchface_price'])) {
+            return round((float) $bonusContext['watchface_price'], 2);
+        }
+
+        $price = (float) $watchface->price;
+        if ($watchface->hasActiveDiscount() && $watchface->discount_price > 0) {
+            $price = (float) $watchface->discount_price;
+        }
+
+        return round($price, 2);
+    }
+}

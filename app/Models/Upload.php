@@ -11,6 +11,9 @@ class Upload extends Model
 
     protected $fillable = [
         'filename',
+        'thumbnail_filename',
+        'small_thumbnail_filename',
+        'optimized_filename',
         'original_name',
         'mime',
         'size',

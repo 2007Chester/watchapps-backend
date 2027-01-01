@@ -9,23 +9,42 @@ class CategorySeeder extends Seeder
 {
     public function run(): void
     {
-        $categories = [
-            ['name' => 'Analog',       'slug' => 'analog',      'sort_order' => 1],
-            ['name' => 'Digital',      'slug' => 'digital',     'sort_order' => 2],
-            ['name' => 'Premium',      'slug' => 'premium',     'sort_order' => 3],
-            ['name' => 'Animated',     'slug' => 'animated',    'sort_order' => 4],
-            ['name' => 'Classic',      'slug' => 'classic',     'sort_order' => 5],
-            ['name' => 'Sport',        'slug' => 'sport',       'sort_order' => 6],
-            ['name' => 'AOD Friendly', 'slug' => 'aod-friendly','sort_order' => 7],
-            ['name' => 'Free',         'slug' => 'free',        'sort_order' => 8],
+        // Категории для циферблатов (оставляем существующие)
+        $watchfaceCategories = [
+            ['name' => 'Аналоговые',   'slug' => 'analogovye',    'sort_order' => 1, 'type' => 'watchface'],
+            ['name' => 'Цифровые',     'slug' => 'cifrovye',      'sort_order' => 2, 'type' => 'watchface'],
+            ['name' => 'Гибридные',    'slug' => 'gibridnye',     'sort_order' => 3, 'type' => 'watchface'],
+            ['name' => 'Анимационные', 'slug' => 'animacionnye',  'sort_order' => 4, 'type' => 'watchface'],
+            ['name' => 'Минимализм',   'slug' => 'minimalizm',    'sort_order' => 5, 'type' => 'watchface'],
+            ['name' => 'Классические', 'slug' => 'klassicheskie', 'sort_order' => 6, 'type' => 'watchface'],
+            ['name' => 'Спортивные',   'slug' => 'sportivnye',    'sort_order' => 7, 'type' => 'watchface'],
+            ['name' => 'Женские',      'slug' => 'zhenskie',      'sort_order' => 8, 'type' => 'watchface'],
         ];
 
-        foreach ($categories as $category) {
+        // Категория для приложений (единая)
+        $appCategories = [
+            ['name' => 'Приложения', 'slug' => 'prilozheniya', 'sort_order' => 1, 'type' => 'app'],
+        ];
+
+        // Категория для игр (единая)
+        $gameCategories = [
+            ['name' => 'Игры', 'slug' => 'igry', 'sort_order' => 1, 'type' => 'game'],
+        ];
+
+        // Объединяем все категории
+        $allCategories = array_merge($watchfaceCategories, $appCategories, $gameCategories);
+
+        foreach ($allCategories as $category) {
             Category::updateOrCreate(
-                ['slug' => $category['slug']],
+                ['slug' => $category['slug'], 'type' => $category['type']],
                 $category
             );
         }
+        
+        // Удаляем старые категории для циферблатов, которых нет в новом списке
+        $watchfaceSlugs = array_column($watchfaceCategories, 'slug');
+        Category::where('type', 'watchface')
+            ->whereNotIn('slug', $watchfaceSlugs)
+            ->delete();
     }
 }
-

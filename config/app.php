@@ -56,6 +56,29 @@ return [
 
     /*
     |--------------------------------------------------------------------------
+    | Frontend URL
+    |--------------------------------------------------------------------------
+    |
+    | This URL is used for generating links in emails and notifications
+    | that point to the frontend application.
+    |
+    */
+
+    'frontend_url' => env('FRONTEND_URL', 'https://watchapps.ru'),
+
+    /*
+    |--------------------------------------------------------------------------
+    | Logo URL for emails
+    |--------------------------------------------------------------------------
+    |
+    | Must return a real image/* Content-Type. Do not use the Next.js /logo.png
+    | path — it is served as text/html and breaks in many mail clients.
+    |
+    */
+    'logo_url' => env('LOGO_URL', env('APP_URL', 'https://watchapps.ru').'/storage/brand/logo-email.jpg'),
+
+    /*
+    |--------------------------------------------------------------------------
     | Application Timezone
     |--------------------------------------------------------------------------
     |
@@ -65,7 +88,7 @@ return [
     |
     */
 
-    'timezone' => 'UTC',
+    'timezone' => 'Europe/Moscow',
 
     /*
     |--------------------------------------------------------------------------
