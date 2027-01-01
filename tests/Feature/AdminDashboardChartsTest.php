@@ -17,6 +17,9 @@ class AdminDashboardChartsTest extends TestCase
 
     public function test_dashboard_charts_cover_signups_watchfaces_sales_and_active_users(): void
     {
+        // Use a day present in both months so the comparison includes the third.
+        $this->travelTo(now()->startOfMonth()->addDays(9)->setTime(12, 0));
+
         $admin = User::factory()->create();
         UserRole::create(['user_id' => $admin->id, 'role' => 'admin']);
 

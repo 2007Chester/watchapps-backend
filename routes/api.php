@@ -419,6 +419,7 @@ Route::middleware(['auth:sanctum', 'role:admin'])
     ->prefix('admin')
     ->group(function () {
         Route::get('/dashboard', [AdminDashboardController::class, 'dashboard']);
+        Route::get('/revenue', \App\Http\Controllers\AdminRevenueController::class);
         Route::get('/install-all', [AdminInstallSettingController::class, 'show']);
         Route::put('/install-all', [AdminInstallSettingController::class, 'update']);
         Route::get('/transitions', [AdminCatalogTransitionController::class, 'index']);
