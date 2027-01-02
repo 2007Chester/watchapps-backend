@@ -149,6 +149,40 @@ final class McpTest extends TestCase
         }
     }
 
+    public function test_client_can_request_additional_scopes_without_losing_statistics(): void
+    {
+        $base = 'Bearer resource_metadata="'.OAuth::ISSUER.'/.well-known/oauth-protected-resource/mcp"';
+        $this->rpc('statistics')->assertUnauthorized()->assertHeader('WWW-Authenticate', $base.', scope="watchfaces.read"');
+        $this->connect('watchfaces.read');
+        $challenge = $base.', error="insufficient_scope", scope="watchfaces.read reviews.read"';
+        $this->rpc('list_reviews')->assertForbidden()->assertHeader('WWW-Authenticate', $challenge)
+            ->assertJsonPath('result._meta.mcp/www_authenticate.0', $challenge);
+        $this->rpc('list_reviews')->assertForbidden();
+        $this->connect('watchfaces.read reviews.read');
+        $this->assertSame(0, $this->tool('list_reviews')['total']);
+        $this->assertSame(0, $this->tool('statistics', ['from' => '2026-12-21', 'to' => '2026-12-27'])['sales']);
+        $this->rpc('create_draft')->assertForbidden()->assertHeader('WWW-Authenticate',
+            $base.', error="insufficient_scope", scope="watchfaces.read reviews.read drafts.write"');
+    }
+
+    public function test_moscow_calendar_week_boundaries(): void
+    {
+        $this->connect();
+        $id = $this->draft()['id'];
+        foreach (['20 23:59:59' => 7, '21 00:00:00' => 70, '27 23:59:59' => 140, '28 00:00:00' => 14] as $at => $income) {
+            $sale = WatchfaceSale::create(['developer_id' => $this->user->id, 'watchface_id' => $id,
+                'currency' => 'RUB', 'price' => $income / 0.7, 'developer_revenue' => $income, 'confirmed_at' => now()]);
+            $sale->timestamps = false;
+            $sale->created_at = '2026-12-'.$at;
+            $sale->save();
+        }
+        $this->connect('watchfaces.read');
+        $data = $this->tool('statistics', ['from' => '2026-12-21', 'to' => '2026-12-27']);
+        $this->assertSame('Europe/Moscow', $data['timezone']);
+        $this->assertSame(2, $data['sales']);
+        $this->assertEquals(210, $data['developer_rub']);
+    }
+
     public function test_stats_filter(): void
     {
         $this->connect();

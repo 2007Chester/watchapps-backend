@@ -64,7 +64,13 @@ final class Server
         $grant = OAuth::access($request);
         $user = OAuth::owner($grant);
         if (! $user || array_diff($required, explode(' ', $grant['scope']))) {
-            $challenge = 'Bearer resource_metadata="'.OAuth::ISSUER.'/.well-known/oauth-protected-resource/mcp", scope="'.implode(' ', $required).'"';
+            $challenge = 'Bearer resource_metadata="'.OAuth::ISSUER.'/.well-known/oauth-protected-resource/mcp"';
+            if ($user) {
+                // Let OAuth clients prompt for the missing permission without dropping existing grants.
+                $required = array_unique(array_merge(explode(' ', $grant['scope']), $required));
+                $challenge .= ', error="insufficient_scope"';
+            }
+            $challenge .= ', scope="'.implode(' ', $required).'"';
 
             return response()->json($base + ['result' => ['isError' => true, 'content' => [['type' => 'text', 'text' => 'Connect Watch Apps with the requested permissions.']],
                 '_meta' => ['mcp/www_authenticate' => [$challenge]]]], $user ? 403 : 401, ['WWW-Authenticate' => $challenge, 'Cache-Control' => 'no-store']);
