@@ -287,6 +287,29 @@ final class McpTest extends TestCase
         $this->assertDatabaseCount('uploads', 0);
     }
 
+    public function test_only_approved_developers_can_download_the_same_plugin_without_oauth_grants(): void
+    {
+        $disk = Storage::fake('local');
+        $this->get(self::DEV.'access')->assertOk()->assertSee('Add ZIP file')->assertSee('Скачать плагин');
+        $this->postJson(self::DEV.'decision', ['action' => 'download'], ['Origin' => OAuth::DEV])->assertUnauthorized();
+        $this->decision('download')->assertStatus(503);
+        $disk->put('mcp/watch-apps.zip', 'distribution-fixture');
+        $this->postJson(self::DEV.'decision', ['action' => 'download'], ['Origin' => 'https://other.invalid', 'Authorization' => 'Bearer fake'])->assertForbidden();
+        $this->connect('watchfaces.read');
+        $this->decision('download')->assertOk()->assertDownload('watch-apps.zip')
+            ->assertHeader('Content-Type', 'application/zip')->assertHeader('X-Content-Type-Options', 'nosniff')
+            ->assertStreamedContent('distribution-fixture');
+        $this->rpc('create_draft')->assertForbidden();
+        $this->user = User::factory()->create(['email_verified_at' => now(), 'onboarding_completed' => true,
+            'developer_verified_by_admin' => true, 'developer_request_status' => 'approved']);
+        $this->decision('download')->assertForbidden();
+        UserRole::create(['user_id' => $this->user->id, 'role' => 'developer']);
+        $this->user->refresh();
+        $this->decision('download')->assertOk()->assertStreamedContent('distribution-fixture');
+        $this->user->forceFill(['developer_banned_at' => now()])->save();
+        $this->decision('download')->assertForbidden();
+    }
+
     public function test_incomplete_or_revoked_approval_blocks_every_stage(): void
     {
         foreach ([
@@ -297,6 +320,7 @@ final class McpTest extends TestCase
             $saved = $this->user->only(array_keys($missing));
             $this->user->forceFill($missing)->save();
             $this->decision('account')->assertForbidden();
+            $this->decision('download')->assertForbidden();
             $this->decision('approve', 'unused')->assertForbidden();
             $this->user->forceFill($saved)->save();
         }

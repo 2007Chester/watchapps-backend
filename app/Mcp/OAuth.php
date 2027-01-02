@@ -5,6 +5,7 @@ namespace App\Mcp;
 use App\Models\User;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Storage;
 
 final class OAuth
 {
@@ -150,6 +151,19 @@ final class OAuth
         }
         if (! self::eligible($u)) {
             return response()->json(['error' => 'developer_not_approved'], 403, ['Cache-Control' => 'no-store']);
+        }
+        if ($action === 'download') {
+            $disk = Storage::disk('local');
+            $file = 'mcp/watch-apps.zip';
+            if (! $disk->exists($file)) {
+                return response()->json(['error' => 'package_unavailable'], 503, ['Cache-Control' => 'no-store']);
+            }
+
+            return $disk->download($file, 'watch-apps.zip', [
+                'Content-Type' => 'application/zip',
+                'Cache-Control' => 'private, no-store',
+                'X-Content-Type-Options' => 'nosniff',
+            ]);
         }
         if ($action === 'account') {
             return response()->json(['account' => $u->email], 200, ['Cache-Control' => 'no-store']);
