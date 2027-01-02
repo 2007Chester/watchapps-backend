@@ -110,6 +110,54 @@ final class McpTest extends TestCase
         $this->rpc('list_watchfaces')->assertUnauthorized();
     }
 
+    public function test_native_oauth_binds_the_exact_registered_callback_and_pkce(): void
+    {
+        $register = OAuth::ISSUER.'/oauth/register';
+        $redirect = 'http://127.0.0.1:57385/callback';
+        foreach (['http://127.0.0.1:80/callback', 'http://127.0.0.1:65536/callback',
+            'http://localhost:57385/callback', 'http://127.0.0.1.example.org:57385/callback',
+            'http://127.0.0.1:57385@other.invalid/callback', $redirect.'?x=1', $redirect.'#test', $redirect.'/next'] as $bad) {
+            $this->postJson($register, ['redirect_uris' => [$bad]])->assertStatus(400);
+        }
+        $this->postJson($register, ['redirect_uris' => [OAuth::CALLBACK, $redirect]])->assertStatus(400);
+        $client = $this->postJson($register, ['redirect_uris' => [$redirect], 'token_endpoint_auth_method' => 'none'])
+            ->assertCreated()->assertJsonPath('redirect_uris.0', $redirect)->json('client_id');
+        $params = ['client_id' => $client, 'redirect_uri' => $redirect, 'response_type' => 'code', 'state' => 'native-state',
+            'code_challenge_method' => 'S256', 'code_challenge' => rtrim(strtr(base64_encode(hash('sha256', self::VERIFY, true)), '+/', '-_'), '='),
+            'resource' => OAuth::URL, 'scope' => 'watchfaces.read'];
+        $authorize = fn ($changes) => $this->get(self::DEV.'authorize?'.http_build_query($changes + $params));
+        $other = 'http://127.0.0.1:57386/callback';
+        $authorize(['client_id' => $this->client])->assertStatus(400);
+        $authorize(['redirect_uri' => $other])->assertStatus(400);
+        $authorize(['redirect_uri' => OAuth::CALLBACK])->assertStatus(400);
+        $authorize(['code_challenge_method' => 'plain'])->assertStatus(400);
+        foreach (['deny', 'wrong_port', 'wrong_verifier', 'approve'] as $case) {
+            $pending = $authorize([])->assertOk()->assertViewHas('desktop', true)->viewData('pending');
+            $url = $this->decision($case === 'deny' ? 'deny' : 'approve', $pending)->assertOk()->json('redirect');
+            $this->assertStringStartsWith($redirect.'?', $url);
+            parse_str(parse_url($url, PHP_URL_QUERY), $q);
+            $this->assertSame('native-state', $q['state']);
+            $this->assertSame(OAuth::ISSUER, $q['iss']);
+            if ($case === 'deny') {
+                $this->assertSame('access_denied', $q['error']);
+                $this->assertArrayNotHasKey('code', $q);
+
+                continue;
+            }
+            $res = $this->post(OAuth::ISSUER.'/oauth/token', ['grant_type' => 'authorization_code', 'code' => $q['code'],
+                'client_id' => $client, 'redirect_uri' => $case === 'wrong_port' ? $other : $redirect,
+                'code_verifier' => $case === 'wrong_verifier' ? str_repeat('b', 60) : self::VERIFY, 'resource' => OAuth::URL]);
+            if ($case !== 'approve') {
+                $res->assertStatus(400);
+
+                continue;
+            }
+            $this->tokens = $res->assertOk()->json();
+            $this->assertSame(0, $this->tool('statistics', ['from' => '2026-12-21', 'to' => '2026-12-27'])['sales']);
+            $this->rpc('create_draft')->assertForbidden();
+        }
+    }
+
     public function test_pkce_audience_rotation_and_revocation(): void
     {
         $url = OAuth::ISSUER.'/oauth/token';

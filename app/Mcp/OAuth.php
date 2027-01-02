@@ -42,24 +42,38 @@ final class OAuth
         return response()->json(['error' => $name], 400, ['Cache-Control' => 'no-store']);
     }
 
-    // One fixed redirect for ChatGPT. Client IDs are public and remain valid across cache flushes.
-    private function client(string $id): string
+    private static function allowedRedirect(string $uri): bool
     {
-        return $id.'.'.hash_hmac('sha256', 'watchapps-chatgpt:'.$id, config('app.key'));
+        if ($uri === self::CALLBACK) {
+            return true;
+        }
+
+        return preg_match('~^http://127[.]0[.]0[.]1:([1-9][0-9]{3,4})/callback$~D', $uri, $port) === 1
+            && (int) $port[1] >= 1024 && (int) $port[1] <= 65535;
+    }
+
+    private function client(string $id, string $redirect): string
+    {
+        // Preserve existing ChatGPT registrations. Native clients bind their exact loopback URI.
+        $data = $redirect === self::CALLBACK ? 'watchapps-chatgpt:'.$id : 'watchapps-native:'.$id.':'.$redirect;
+
+        return $id.'.'.hash_hmac('sha256', $data, config('app.key'));
     }
 
     public function register(Request $r)
     {
-        if ($r->input('redirect_uris') !== [self::CALLBACK]) {
+        $uris = $r->input('redirect_uris');
+        if (! is_array($uris) || ! array_is_list($uris) || count($uris) !== 1 || ! is_string($uris[0]) || ! self::allowedRedirect($uris[0])) {
             return $this->error('invalid_redirect_uri');
         }
+        $redirect = $uris[0];
         if ($r->input('token_endpoint_auth_method', 'none') !== 'none') {
             return $this->error('invalid_client_metadata');
         }
 
-        return response()->json(['client_id' => $this->client(bin2hex(random_bytes(16))),
-            'redirect_uris' => [self::CALLBACK], 'grant_types' => self::GRANTS, 'response_types' => ['code'],
-            'token_endpoint_auth_method' => 'none', 'client_name' => 'ChatGPT'], 201, ['Cache-Control' => 'no-store']);
+        return response()->json(['client_id' => $this->client(bin2hex(random_bytes(16)), $redirect),
+            'redirect_uris' => [$redirect], 'grant_types' => self::GRANTS, 'response_types' => ['code'],
+            'token_endpoint_auth_method' => 'none', 'client_name' => $redirect === self::CALLBACK ? 'ChatGPT' : 'Desktop MCP'], 201, ['Cache-Control' => 'no-store']);
     }
 
     private static function key(string $kind, string $id): string
@@ -91,7 +105,7 @@ final class OAuth
             }
         }
         $id = substr($a['client_id'], 0, 32);
-        if (! hash_equals($this->client($id), $a['client_id']) || $a['redirect_uri'] !== self::CALLBACK ||
+        if (! self::allowedRedirect($a['redirect_uri']) || ! hash_equals($this->client($id, $a['redirect_uri']), $a['client_id']) ||
             $a['resource'] !== self::URL || ($a['response_type'] ?? null) !== 'code' ||
             ($a['code_challenge_method'] ?? null) !== 'S256' || ! preg_match('/^[\w-]{43}$/D', $a['code_challenge'])) {
             return $this->error('invalid_request');
@@ -100,17 +114,17 @@ final class OAuth
         if (! is_string($scope) || array_diff(explode(' ', $scope), self::SCOPES)) {
             return $this->error('invalid_scope');
         }
-        $pending = self::issue('pending', ['client' => $a['client_id'], 'aud' => $a['resource'], 'state' => $a['state'],
+        $pending = self::issue('pending', ['client' => $a['client_id'], 'redirect' => $a['redirect_uri'], 'aud' => $a['resource'], 'state' => $a['state'],
             'challenge' => $a['code_challenge'], 'scope' => $scope], 600);
 
-        return $this->page($pending, $scope);
+        return $this->page($pending, $scope, $a['redirect_uri'] !== self::CALLBACK);
     }
 
-    public function page(string $pending = '', string $scope = '')
+    public function page(string $pending = '', string $scope = '', bool $desktop = false)
     {
         $nonce = bin2hex(random_bytes(16));
 
-        return response(view('mcp.access', compact('nonce', 'pending', 'scope')), 200, [
+        return response(view('mcp.access', compact('nonce', 'pending', 'scope', 'desktop')), 200, [
             'Cache-Control' => 'no-store', 'Referrer-Policy' => 'no-referrer', 'X-Frame-Options' => 'DENY',
             'Content-Security-Policy' => "default-src 'none'; script-src 'nonce-$nonce'; style-src 'nonce-$nonce'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
         ]);
@@ -166,7 +180,7 @@ final class OAuth
             $params['code'] = self::issue('code', $p, 120);
         }
 
-        return response()->json(['redirect' => self::CALLBACK.'?'.http_build_query($params)], 200, ['Cache-Control' => 'no-store']);
+        return response()->json(['redirect' => ($p['redirect'] ?? self::CALLBACK).'?'.http_build_query($params)], 200, ['Cache-Control' => 'no-store']);
     }
 
     public static function owner(?array $grant): ?User
@@ -210,7 +224,7 @@ final class OAuth
         }
         if ($kind === 'code') {
             $v = $r->input('code_verifier');
-            if ($r->input('redirect_uri') !== self::CALLBACK || ! is_string($v) || ! preg_match('/^[a-zA-Z0-9._~-]{43,128}$/D', $v)
+            if ($r->input('redirect_uri') !== ($p['redirect'] ?? self::CALLBACK) || ! is_string($v) || ! preg_match('/^[a-zA-Z0-9._~-]{43,128}$/D', $v)
                 || ! hash_equals($p['challenge'], rtrim(strtr(base64_encode(hash('sha256', $v, true)), '+/', '-_'), '='))) {
                 return $this->error('invalid_grant');
             }
