@@ -366,6 +366,14 @@ class WatchfaceService
         // КРИТИЧНО: Выполняем нормализацию ПОСЛЕ завершения транзакции БД
         // Это гарантирует, что файлы закоммичены и доступны для обработки
         // Выполнение внутри транзакции может вызывать блокировки БД и проблемы с конфигурацией
+        if ($filesToNormalize !== []) {
+            // An importer may hold an outer transaction and a row lock.
+            DB::afterCommit(fn () => $this->normalizeAttachedFiles($filesToNormalize));
+        }
+    }
+
+    private function normalizeAttachedFiles(array $filesToNormalize): void
+    {
         foreach ($filesToNormalize as $item) {
             $fileId = (int) ($item['watchface_file_id'] ?? 0);
             \Log::info('WFF file attached, starting normalization via wff:normalize command (after transaction)', $item);
