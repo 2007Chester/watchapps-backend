@@ -34,7 +34,9 @@ final class McpTest extends TestCase
     {
         parent::setUp();
         Storage::fake('public');
-        $this->user = User::factory()->create();
+        Storage::disk('public')->makeDirectory('uploads');
+        $this->user = User::factory()->create(['email_verified_at' => now(), 'onboarding_completed' => true,
+            'developer_verified_by_admin' => true, 'developer_request_status' => 'approved']);
         UserRole::create(['user_id' => $this->user->id, 'role' => 'developer']);
         $this->client = $this->postJson(OAuth::ISSUER.'/oauth/register', ['redirect_uris' => [OAuth::CALLBACK], 'token_endpoint_auth_method' => 'none'])
             ->assertCreated()->json('client_id');
@@ -95,7 +97,7 @@ final class McpTest extends TestCase
         $this->getJson(OAuth::ISSUER.'/.well-known/oauth-protected-resource/mcp')->assertJsonPath('resource', OAuth::URL);
         $this->getJson(OAuth::ISSUER.'/.well-known/oauth-authorization-server')->assertJsonPath('issuer', OAuth::ISSUER);
         $this->postJson(OAuth::ISSUER.'/oauth/register', ['redirect_uris' => ['https://example.org/']])->assertStatus(400);
-        $this->postJson(OAuth::URL, ['jsonrpc' => '2.0', 'id' => 1, 'method' => 'tools/list'])->assertOk()->assertJsonCount(8, 'result.tools');
+        $this->postJson(OAuth::URL, ['jsonrpc' => '2.0', 'id' => 1, 'method' => 'tools/list'])->assertOk()->assertJsonCount(14, 'result.tools');
         $this->postJson(OAuth::URL, ['jsonrpc' => '2.0', 'method' => 'tools/call', 'params' => ['name' => 'create_draft']])->assertStatus(202);
         $this->assertDatabaseCount('watchfaces', 0);
         $this->rpc('list_watchfaces')->assertUnauthorized()->assertHeader('WWW-Authenticate');
@@ -201,6 +203,271 @@ final class McpTest extends TestCase
         $this->connect();
         $this->assertSame('failed', $this->tool('upload_status', $job)['state']);
         $this->assertDatabaseCount('uploads', 0);
+    }
+
+    public function test_incomplete_or_revoked_approval_blocks_every_stage(): void
+    {
+        foreach ([
+            ['developer_request_status' => 'draft'], ['developer_request_status' => 'pending'], ['developer_request_status' => 'rejected'],
+            ['developer_verified_by_admin' => false], ['onboarding_completed' => false], ['email_verified_at' => null],
+            ['developer_banned_at' => now()], ['banned_at' => now()],
+        ] as $missing) {
+            $saved = $this->user->only(array_keys($missing));
+            $this->user->forceFill($missing)->save();
+            $this->decision('account')->assertForbidden();
+            $this->decision('approve', 'unused')->assertForbidden();
+            $this->user->forceFill($saved)->save();
+        }
+        $this->connect();
+        $code = $this->authorize();
+        $this->user->update(['developer_request_status' => 'pending']);
+        $this->post(OAuth::ISSUER.'/oauth/token', $code)->assertStatus(400);
+        $this->rpc('list_watchfaces')->assertUnauthorized();
+        $this->post(OAuth::ISSUER.'/oauth/token', ['grant_type' => 'refresh_token', 'client_id' => $this->client, 'refresh_token' => $this->tokens['refresh_token']])->assertStatus(400);
+        $this->decision('revoke')->assertOk();
+        $this->user->update(['developer_request_status' => 'approved']);
+        $this->rpc('list_watchfaces')->assertUnauthorized();
+    }
+
+    private function listing(): array
+    {
+        $cat = Category::firstOrCreate(['slug' => 'analog'], ['name' => 'Analog', 'type' => 'watchface', 'sort_order' => 1]);
+
+        return ['title' => 'MCP sample', 'description' => 'Full description', 'category_id' => $cat->id, 'market' => 'CIS',
+            'price' => 0, 'currency' => 'RUB', 'request_key' => 'full'];
+    }
+
+    public function test_payment_approval_currency_and_discount(): void
+    {
+        $this->connect();
+        $a = ['price' => 2.99, 'currency' => 'EUR', 'discount_percent' => 25, 'discount_start_at' => now()->addDay()->toDateString(),
+            'discount_end_at' => now()->addDays(3)->toDateString()] + $this->listing();
+        $this->user->update(['payment_details' => ['fixture' => true]]);
+        $this->rpc('create_draft', $a)->assertJsonPath('result.isError', true);
+        $this->assertDatabaseCount('watchfaces', 0);
+        $this->user->update(['payment_approved_by_admin' => true]);
+        $this->rpc('create_draft', ['price' => 0] + $a)->assertJsonPath('result.isError', true);
+        $this->rpc('create_draft', ['discount_end_at' => 'bad-date'] + $a)->assertJsonPath('result.isError', true);
+        $w = $this->tool('create_draft', $a);
+        $this->assertSame('EUR', $w['price_currency']);
+        $this->assertEquals(2.99, $w['price_input']);
+        $this->assertSame(25, $w['discount_percent']);
+        $this->assertSame($a['discount_start_at'], $w['discount_start_at']);
+        $this->assertContains('promo', $w['missing_required']);
+    }
+
+    public function test_rejected_zip_and_incomplete_direct_files_create_no_draft(): void
+    {
+        $this->connect();
+        $a = $this->listing() + ['package_name' => 'org.example.mcpcheck', 'files' => [self::FILE]];
+        $this->rpc('import_watchface', ['roles' => ['apk', 'icon', 'promo', 'promo', 'watch_screenshot']] + $a)->assertJsonPath('result.isError', true);
+        $this->app->instance(Attachment::class, new class extends Attachment
+        {
+            public function download(string $url, string $path, int $limit, int $seconds): void
+            {
+                $zip = new \ZipArchive;
+                $zip->open($path, \ZipArchive::OVERWRITE);
+                $zip->addFromString('../icon.png', 'no');
+                $zip->close();
+            }
+        });
+        $job = $this->tool('import_watchface', $a);
+        $status = $this->tool('upload_status', $job);
+        $this->assertSame('failed', $status['state']);
+        $this->assertStringContainsString('Unsafe ZIP path', $status['error']);
+        $this->assertDatabaseCount('watchfaces', 0);
+        $this->assertDatabaseCount('uploads', 0);
+    }
+
+    public function test_revoked_developer_cannot_run_pending_import(): void
+    {
+        $this->connect();
+        \Illuminate\Support\Facades\Queue::fake();
+        $this->tool('import_watchface', $this->listing() + ['package_name' => 'org.example.mcpcheck', 'files' => [self::FILE]]);
+        $this->user->update(['developer_verified_by_admin' => false]);
+        $attachment = $this->createMock(Attachment::class);
+        $attachment->expects($this->never())->method('download');
+        \Illuminate\Support\Facades\Queue::assertPushed(\App\Mcp\UploadJob::class, function ($queued) use ($attachment) {
+            $queued->handle($attachment);
+
+            return true;
+        });
+        $this->assertDatabaseCount('watchfaces', 0);
+    }
+
+    private function sampleFiles(): array
+    {
+        if (! getenv('MCP_TEST_APK')) {
+            $this->markTestSkipped('Provide a synthetic signed org.example.mcpcheck WFF fixture.');
+        }
+        $image = function (int $width, int $height, string $format = 'png') {
+            $im = imagecreatetruecolor($width, $height);
+            imagefill($im, 0, 0, imagecolorallocate($im, 12, 120, 51));
+            ob_start();
+            ('image'.$format)($im);
+
+            return ob_get_clean();
+        };
+        $chunk = fn ($type, $data) => $type.pack('V', strlen($data)).$data.(strlen($data) % 2 ? "\0" : '');
+        $side = chr(95).chr(0).chr(0);
+        $frame = str_repeat(chr(0), 6).$side.$side.pack('V', 100).substr($image(96, 96, 'webp'), 12);
+        $animation = $chunk('RIFF', 'WEBP'.$chunk('VP8X', pack('V', 2).$side.$side).$chunk('ANIM', str_repeat(chr(0), 6)).str_repeat($chunk('ANMF', $frame), 2));
+
+        return ['model.apk' => file_get_contents(getenv('MCP_TEST_APK')), 'icon.png' => $image(512, 512),
+            'gallery/10.jpg' => $image(432, 768, 'jpeg'), 'gallery/2.png' => $image(432, 768),
+            'watch/1.jpg' => $image(450, 450, 'jpeg'), 'aod/1.png' => $image(450, 450), 'animated-icon.webp' => $animation, 'push.png' => $image(720, 480)];
+    }
+
+    public function test_complete_zip_with_all_media_and_wff(): void
+    {
+        $this->connect();
+        $sample = $this->sampleFiles();
+        $this->app->instance(Attachment::class, new class($sample) extends Attachment
+        {
+            public function __construct(private array $sample) {}
+
+            public function download(string $url, string $path, int $limit, int $seconds): void
+            {
+                $zip = new \ZipArchive;
+                $zip->open($path, \ZipArchive::OVERWRITE);
+                foreach ($this->sample as $name => $content) {
+                    $zip->addFromString('WatchApps/'.$name, $content);
+                }
+                $zip->close();
+            }
+        });
+        $a = $this->listing() + ['package_name' => 'org.example.mcpcheck', 'files' => [self::FILE]];
+        $job = $this->tool('import_watchface', $a);
+        $this->assertSame($job, $this->tool('import_watchface', $a));
+        $status = $this->tool('upload_status', $job);
+        $this->assertSame('attached', $status['state'], $status['error'] ?? '');
+        $card = $this->tool('get_watchface', ['id' => $status['id'], 'include_text' => true]);
+        $this->assertSame('draft', $card['status']);
+        $this->assertSame($a['description'], $card['ru']['description']);
+        $this->assertSame(2, $card['promo_count']);
+        $this->assertSame([], $card['missing_optional']);
+        $this->assertSame(config('wff.enabled') ? [] : ['wff_validation'], $card['missing_required']);
+        $this->assertSame($a['package_name'], $card['package_name']);
+        $w = Watchface::findOrFail($card['id']);
+        $this->assertTrue(str_ends_with($w->files->firstWhere('type', 'screenshot')->upload->original_name, '.png'));
+        $this->assertSame(200, $w->files->firstWhere('type', 'watch_screenshot')->sort_order);
+        $this->assertSame(300, $w->files->firstWhere('type', 'aod_screenshot')->sort_order);
+        $this->assertSame(100, $w->files->firstWhere('type', 'push_notification')->sort_order);
+        $this->rpc('import_watchface', ['request_key' => 'again'] + $a)->assertJsonPath('result.isError', true);
+        $this->assertDatabaseCount('watchfaces', 1);
+    }
+
+    public function test_separate_attachments_and_append(): void
+    {
+        $this->connect();
+        $sample = $this->sampleFiles();
+        $this->app->instance(Attachment::class, new class(array_values($sample)) extends Attachment
+        {
+            public function __construct(private array $sample) {}
+
+            public function download(string $url, string $path, int $limit, int $seconds): void
+            {
+                file_put_contents($path, $this->sample[(int) basename($url)]);
+            }
+        });
+        $files = array_map(fn ($i) => ['file_id' => "id-$i", 'download_url' => "https://files.oaiusercontent.com/$i"], range(0, 4));
+        $args = $this->listing() + ['package_name' => 'org.example.mcpcheck', 'files' => $files, 'roles' => ['apk', 'icon', 'promo', 'promo', 'watch_screenshot']];
+        $job = $this->tool('import_watchface', $args);
+        $status = $this->tool('upload_status', $job);
+        $this->assertSame('attached', $status['state'], $status['error'] ?? '');
+        $this->assertSame(['animated_icon', 'aod_screenshot', 'push_notification'], $status['missing_optional']);
+        $append = ['id' => $status['id'], 'kind' => 'screenshot', 'files' => [$files[2]], 'request_key' => 'extra'];
+        $job = $this->tool('upload_files', $append);
+        $this->assertSame(3, $this->tool('upload_status', $job)['files']['screenshot']);
+        $this->rpc('upload_files', ['files' => array_fill(0, 7, $files[2]), 'request_key' => 'overflow'] + $append)->assertJsonPath('result.isError', true);
+    }
+
+    private function review(): \App\Models\WatchfaceRating
+    {
+        $this->connect();
+        $id = $this->draft()['id'];
+        Watchface::whereKey($id)->update(['status' => 'published']);
+
+        return \App\Models\WatchfaceRating::create(['watchface_id' => $id, 'user_id' => User::factory()->create()->id,
+            'rating' => 2, 'comment' => 'Question about the date']);
+    }
+
+    private function reviewTarget($review): array
+    {
+        $data = $this->tool('list_reviews', ['review_id' => $review->id]);
+        $this->assertSame(1, $data['total']);
+        $this->assertArrayNotHasKey('user', $data['items'][0]);
+        $this->assertArrayNotHasKey('user_id', $data['items'][0]);
+
+        return array_intersect_key($data['items'][0], array_flip(['review_id', 'watchface_id', 'revision']));
+    }
+
+    public function test_review_scopes_and_ownership(): void
+    {
+        $r = $this->review();
+        $this->rpc('list_reviews')->assertForbidden();
+        $this->rpc('reply_to_review')->assertForbidden();
+        $this->connect('reviews.read');
+        $this->rpc('statistics')->assertForbidden();
+        $a = $this->reviewTarget($r);
+        $this->rpc('reply_to_review', $a + ['reply' => 'Hello'])->assertForbidden();
+        $this->rpc('delete_review_reply', $a)->assertForbidden();
+        $this->rpc('report_review', $a + ['reason' => 'Reported for review'])->assertForbidden();
+        $this->connect('reviews.read reviews.write');
+        $other = Watchface::findOrFail($r->watchface_id)->replicate();
+        $other->slug = 'different-slug';
+        $other->save();
+        $this->rpc('reply_to_review', ['watchface_id' => $other->id, 'reply' => 'Wrong'] + $a)->assertJsonPath('result.isError', true);
+        Watchface::whereKey($r->watchface_id)->update(['developer_id' => User::factory()->create()->id]);
+        $this->assertSame(0, $this->tool('list_reviews')['total']);
+        $this->rpc('reply_to_review', $a + ['reply' => 'Hello'])->assertJsonPath('result.isError', true);
+        $this->rpc('report_review', $a + ['reason' => 'Reported for review'])->assertJsonPath('result.isError', true);
+        $this->assertDatabaseCount('watchface_rating_replies', 0);
+        $this->assertDatabaseCount('watchface_rating_complaints', 0);
+    }
+
+    public function test_review_reply_update_delete_and_filters(): void
+    {
+        $r = $this->review();
+        $this->mock(\App\Services\NotificationService::class, fn ($m) => $m->shouldReceive('notifyUserReviewReply')->twice());
+        $this->connect('reviews.read reviews.write');
+        $summary = $this->tool('list_reviews', ['rating' => 2, 'unanswered' => true, 'search' => 'date', 'summary_only' => true]);
+        $this->assertEquals(2, $summary['average']);
+        $this->assertEquals(1, $summary['stars'][2]);
+        $this->assertArrayNotHasKey('items', $summary);
+        $a = $this->reviewTarget($r);
+        $posted = $this->tool('reply_to_review', $a + ['reply' => 'First']);
+        $this->assertNotNull($posted['reply_id']);
+        $this->assertSame(0, $this->tool('list_reviews', ['unanswered' => true])['total']);
+        $this->rpc('reply_to_review', $a + ['reply' => 'Stale'])->assertJsonPath('result.isError', true);
+        $a = $this->reviewTarget($r);
+        $this->rpc('reply_to_review', $a + ['reply' => 'First'])->assertJsonPath('result.isError', true);
+        $updated = $this->tool('reply_to_review', $a + ['reply' => 'Updated']);
+        $this->assertSame($posted['reply_id'], $updated['reply_id']);
+        $this->assertSame('Updated', $r->fresh()->reply->reply);
+        $this->rpc('delete_review_reply', $a)->assertJsonPath('result.isError', true);
+        $deleted = $this->tool('delete_review_reply', $this->reviewTarget($r));
+        $this->assertNull($deleted['reply_id']);
+        $this->assertNull($r->fresh()->reply);
+        $this->assertSame('Question about the date', $r->fresh()->comment);
+    }
+
+    public function test_review_complaint_is_submitted_once_and_tracked(): void
+    {
+        $r = $this->review();
+        foreach ([\App\Services\SalesMaxBot::class, \App\Services\TelegramBotService::class] as $service) {
+            $this->mock($service, fn ($m) => $m->shouldReceive('notifyReviewComplaint')->once());
+        }
+        $this->connect('reviews.read reviews.write');
+        $a = $this->reviewTarget($r);
+        $this->rpc('report_review', $a + ['reason' => 'short'])->assertJsonPath('result.isError', true);
+        $sent = $this->tool('report_review', $a + ['reason' => 'Test complaint containing details']);
+        $this->assertSame('pending', $sent['report_status']);
+        $this->rpc('report_review', $this->reviewTarget($r) + ['reason' => 'Another test complaint'])->assertJsonPath('result.isError', true);
+        $this->assertDatabaseCount('watchface_rating_complaints', 1);
+        $reports = $this->tool('list_review_reports', ['status' => 'pending']);
+        $this->assertSame($r->id, $reports['items'][0]['rating_id']);
+        $this->assertArrayNotHasKey('review_user_name', $reports['items'][0]);
     }
 
     public function test_signed_fixture_if_supplied(): void

@@ -26,14 +26,21 @@ final class Catalog
     public function run(string $name, array $a, array $grant): array
     {
         return match ($name) {
-            'categories' => Category::where('type', 'watchface')->orderBy('sort_order')->get(['id', 'name'])->toArray(),
+            'list_reviews','list_review_reports','reply_to_review','delete_review_reply','report_review' => (new Reviews($this->user))->run($name, $a),
+            'categories' => $this->categories()->orderBy('sort_order')->get(['id', 'name'])->toArray(),
             'list_watchfaces' => $this->search($a),
             'get_watchface' => $this->detail($this->face($a['id']), $a['include_text'] ?? false),
             'statistics' => $this->stats($a),
-            'create_draft','upload_files' => $this->once($name, $a, $grant),
+            'create_draft','import_watchface','upload_files' => $this->once($name, $a, $grant),
             'edit_draft' => $this->edit($a),
             'upload_status' => Cache::get('mcp:job:'.$this->user->id.':'.$a['job_id']) ?? throw new Problem('Job missing or expired.'),
         };
+    }
+
+    private function categories()
+    {
+        return Category::where('type', 'watchface')->whereNotIn('slug', ['popular', 'new', 'discounts', 'free', 'populars'])
+            ->whereNotIn('name', ['Популярные', 'Новинки', 'Скидки', 'Бесплатные']);
     }
 
     private function query()
@@ -52,12 +59,19 @@ final class Catalog
         $w = $this->face($id, $lock);
         Problem::check($w->status === 'draft' && ! $w->banned_at && ! $w->first_published_at, 'Only never-published, unrestricted drafts are editable.');
         if (! $w->is_free && $w->price > 0) {
-            $offer = DeveloperOfferDocument::where('is_active', true)->orderByDesc('version')->first();
-            Problem::check(! $offer || DeveloperOfferAcceptance::where('user_id', $this->user->id)
-                ->where('developer_offer_document_id', $offer->id)->exists(), 'Review the current offer in the developer console.');
+            $this->checkPaid();
         }
 
         return $w;
+    }
+
+    private function checkPaid(): void
+    {
+        Problem::check($this->user->payment_approved_by_admin && is_array($this->user->payment_details) && count($this->user->payment_details) > 0,
+            'Платные модели требуют одобренных администратором платёжных данных.');
+        $offer = DeveloperOfferDocument::where('is_active', true)->orderByDesc('version')->first();
+        Problem::check(! $offer || DeveloperOfferAcceptance::where('user_id', $this->user->id)
+            ->where('developer_offer_document_id', $offer->id)->exists(), 'Review the current offer in the developer console.');
     }
 
     private function search(array $a): array
@@ -84,15 +98,28 @@ final class Catalog
         return hash('sha256', json_encode([$w->getAttributes(), $w->translations->firstWhere('locale', 'ru')?->getAttributes()], JSON_THROW_ON_ERROR));
     }
 
-    private function detail(Watchface $w, bool $text = false): array
+    public function detail(Watchface $w, bool $text = false): array
     {
         $wff = $w->files->firstWhere('type', 'wff');
         $ru = $w->translations->firstWhere('locale', 'ru');
 
-        return $w->only(['id', 'title', 'package_name', 'version', 'status', 'price', 'is_free', 'min_sdk', 'wear_os_version']) +
+        $counts = Bundle::counts($w);
+        $missing = [];
+        foreach (['title' => filled($w->title), 'description' => filled($w->description), 'category' => $w->categories->isNotEmpty(),
+            'icon' => ! empty($counts['icon']), 'promo' => ($counts['screenshot'] ?? 0) >= 2, 'watch_screenshot' => ! empty($counts['watch_screenshot']),
+            'apk' => (bool) $wff, 'wff_validation' => $wff?->validation_status === 'valid' && ! empty($wff->validation_token)] as $field => $ok) {
+            if (! $ok) {
+                $missing[] = $field;
+            }
+        }
+
+        return $w->only(['id', 'title', 'package_name', 'version', 'status', 'price', 'price_input', 'price_currency', 'is_free', 'min_sdk', 'wear_os_version', 'discount_percent', 'discount_price']) +
+            ['discount_start_at' => $w->discount_start_at?->toDateString(), 'discount_end_at' => $w->discount_end_at?->toDateString(),
+                'missing_required' => $missing, 'missing_optional' => array_values(array_diff(['animated_icon', 'aod_screenshot', 'push_notification'], array_keys($counts))),
+                'promo_count' => $counts['screenshot'] ?? 0, 'version_code' => $wff?->version_code] +
             ['revision' => $this->revision($w), 'url' => OAuth::DEV.'/dev/watchfaces/'.$w->id.'/edit',
                 'countries' => $w->countries->pluck('country_code'), 'categories' => $w->categories->pluck('id'),
-                'files' => $w->files->countBy('type'), 'animated_icon' => (bool) $w->animated_icon,
+                'files' => $counts, 'animated_icon' => (bool) $w->animated_icon,
                 'wff_status' => $wff?->validation_status, 'wff_validated' => $wff?->validation_status === 'valid' && ! empty($wff->validation_token)]
              + ($text ? ['ru' => ['title' => $ru?->title ?? $w->title, 'description' => mb_substr($ru?->description ?? $w->description ?? '', 0, 12000)]] : []);
     }
@@ -142,11 +169,18 @@ final class Catalog
 
                 return $this->detail($w);
             }
-            $w = $this->draft($a['id']);
-            UploadJob::checkSlot($w, $a);
+            if ($name === 'import_watchface') {
+                $this->listing($a);
+                $this->checkPackage($a['package_name']);
+                Bundle::validateRequest($a);
+                $a['kind'] = 'bundle';
+            } else {
+                $w = $this->draft($a['id']);
+                UploadJob::checkSlot($w, $a);
+            }
             $job = bin2hex(random_bytes(16));
             $status = 'mcp:job:'.$this->user->id.':'.$job;
-            Cache::put($status, ['state' => 'queued', 'id' => $w->id], 900);
+            Cache::put($status, ['state' => 'queued', 'id' => $a['id'] ?? null, 'kind' => $a['kind']], 900);
             dispatch(new UploadJob($grant, $a, $status))->onQueue('default');
             Cache::put($key, ['hash' => $hash, 'job_id' => $job], 86400);
 
@@ -161,13 +195,41 @@ final class Catalog
         return $req->setUserResolver(fn () => $u);
     }
 
-    private function create(array $a): Watchface
+    public function checkPackage(string $package): void
     {
-        Problem::check(Category::where('type', 'watchface')->whereKey($a['category_id'])->exists(), 'Unknown category.');
+        Problem::check(preg_match('/^[a-zA-Z]\\w*(?:\\.[a-zA-Z]\\w*)+$/D', $package) === 1, 'Expected package_name required.');
+        $existing = $this->query()->where('package_name', $package)->first();
+        if ($existing) {
+            throw new Problem('Package already belongs to your card #'.$existing->id.'. Read it before continuing.');
+        }
+    }
+
+    private function listing(array $a): array
+    {
+        Problem::check($this->categories()->whereKey($a['category_id'])->exists(), 'Unknown category.');
+        $legacy = isset($a['price_rub']);
+        Problem::check($legacy ? ! isset($a['price']) && ! isset($a['currency']) : isset($a['price'],$a['currency']),
+            'Specify price and currency, or price_rub only.');
+        $price = $a['price_rub'] ?? $a['price'];
+        $currency = $a['currency'] ?? 'RUB';
+        Problem::check(round($price, $currency === 'RUB' ? 0 : 2) == $price, 'Use whole RUB or at most two decimals for USD/EUR.');
+        if ($price > 0) {
+            $this->checkPaid();
+        }
+        $discount = Arr::only($a, ['discount_percent', 'discount_start_at', 'discount_end_at']);
+        if ($discount) {
+            Problem::check($price > 0 && count($discount) === 3, 'Discount requires a paid model, percent, start and end dates.');
+            validator($discount, ['discount_start_at' => 'date_format:Y-m-d', 'discount_end_at' => 'date_format:Y-m-d|after:discount_start_at'])->validate();
+        }
         $text = array_map('trim', Arr::only($a, ['title', 'description']));
-        $req = self::request($this->user, $text + ['type' => 'watchface', 'categories' => [$a['category_id']],
-            'price' => $a['price_rub'], 'is_free' => $a['price_rub'] === 0, 'price_currency' => 'RUB',
-            'translations' => ['ru' => $text], 'countries' => WatchfaceLocale::CIS_COUNTRIES]);
+
+        return $text + $discount + ['type' => 'watchface', 'categories' => [$a['category_id']], 'price' => $price,
+            'is_free' => $price == 0, 'price_currency' => $currency, 'translations' => ['ru' => $text], 'countries' => WatchfaceLocale::CIS_COUNTRIES];
+    }
+
+    public function create(array $a): Watchface
+    {
+        $req = self::request($this->user, $this->listing($a));
 
         return DB::transaction(function () use ($req) {
             $res = app(WatchfaceController::class)->store($req);

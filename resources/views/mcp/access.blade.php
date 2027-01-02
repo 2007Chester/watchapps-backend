@@ -18,7 +18,8 @@ hr{border:0;border-top:1px solid #343a44;margin:24px 0}
 <header>Watch Apps · Кабинет разработчика</header>
 <h1>{{ $pending ? 'Подключить ChatGPT?' : 'Watch Apps в ChatGPT' }}</h1>
 @unless ($pending)
-<p>Смотрите продажи, редактируйте черновики и загружайте файлы циферблатов из чата. Публикация остаётся в кабинете.</p>
+<p>Смотрите продажи, отвечайте на отзывы, редактируйте черновики и загружайте файлы циферблатов из чата. Публикация циферблатов остаётся в кабинете.</p>
+<p>Для подключения нужны подтверждённая почта, заполненная анкета и одобрение администратора Watch Apps.</p>
 <div class="endpoint"><code id="endpoint">https://api.watchapps.ru/mcp</code></div>
 <button id="copy">Скопировать адрес</button>
 <a href="https://chatgpt.com/plugins" target="_blank" rel="noopener noreferrer">Открыть ChatGPT ↗</a>
@@ -28,6 +29,15 @@ hr{border:0;border-top:1px solid #343a44;margin:24px 0}
 <li>Проверьте разрешения, нажмите Create as a plugin и подключите свой аккаунт разработчика. Можно разрешить только чтение.</li>
 <li>В чате выберите @Watch Apps и напишите «Покажи мои продажи за прошлую неделю».</li>
 </ol>
+<details><summary>Как работать с отзывами</summary>
+<p>Разрешите чтение отзывов или добавьте управление ответами. Если подключались раньше, обновите инструменты в ChatGPT и повторно авторизуйтесь с новыми правами.</p>
+<p>Пример запроса — «Покажи отзывы без ответа и предложи тексты ответов». Публикация и правка ответа могут отправить уведомление автору. Удалять можно только свои ответы. Жалобы рассматривает модератор.</p>
+</details>
+<details><summary>Как загрузить новый циферблат</summary>
+<p>Приложите файлы по отдельности или одним ZIP. Укажите название, описание, категорию, пакет APK и цену с валютой. При желании задайте процент и даты скидки. Для бесплатной модели явно укажите, что она бесплатная.</p>
+<p>В ZIP положите подписанный APK, icon.png и папки gallery/ (2–8 промо), watch/ (1–8 снимков для примерки). По желанию добавьте animated-icon.webp, папку aod/ (до 6 снимков) и push.png. Нумеруйте файлы в порядке показа.</p>
+<p>Попросите «Создай черновик для России и СНГ, проверь все файлы и верни ссылку». Для платной модели нужны одобренные реквизиты и принятая действующая оферта.</p>
+</details>
 <small>Возможность добавлять MCP-серверы зависит от настроек ChatGPT. <a href="https://developers.openai.com/plugins/deploy/connect-chatgpt" target="_blank" rel="noopener noreferrer">Инструкция OpenAI ↗</a></small>
 <hr>
 <h2>Управление доступом</h2>
@@ -44,9 +54,15 @@ hr{border:0;border-top:1px solid #343a44;margin:24px 0}
 @if (str_contains($scope, 'drafts.write'))
 <li>Создавать черновики, менять их текст и добавлять файлы в фоне.</li>
 @endif
+@if (str_contains($scope, 'reviews.read'))
+<li>Читать отзывы на ваши циферблаты, оценки и статусы жалоб.</li>
+@endif
+@if (str_contains($scope, 'reviews.write'))
+<li>Публиковать, менять и удалять ваши ответы, отправлять жалобы модератору. Автор отзыва может получить уведомление.</li>
+@endif
 </ul>
-<p>ChatGPT получит доступ на срок до 30 дней. Публикация, удаление и рассылки недоступны. Подтверждайте только подключение, которое начали сами.</p>
-<button id="approve">Разрешить</button> @if (str_contains($scope, 'drafts.write') && str_contains($scope, 'watchfaces.read'))
+<p>ChatGPT получит доступ на срок до 30 дней. Публикация и удаление циферблатов, рассылки и удаление чужих отзывов недоступны. Подтверждайте только подключение, которое начали сами.</p>
+<button id="approve">Разрешить</button> @if (str_contains($scope, '.write') && str_contains($scope, '.read'))
 <button id="read">Только чтение</button>
 @endif
 <button id="deny">Отмена</button>
@@ -76,6 +92,11 @@ async function act(action) {
             method:'POST', headers:{'Content-Type':'application/json',Accept:'application/json',Authorization:'Bearer '+token},
             body:JSON.stringify({action,pending:'{{ $pending }}'})
         });
+        if (response.status === 403) {
+            el('status').textContent='Подключить ChatGPT может только одобренный разработчик с подтверждённой почтой и завершённой анкетой. Проверьте статус в кабинете.';
+            el('login').hidden = false;
+            return;
+        }
         if (response.status === 400) {
             el('status').textContent='Запрос устарел. Начните подключение заново в ChatGPT.';
             return;

@@ -14,7 +14,7 @@ final class OAuth
 
     public const DEV = 'https://dev.watchapps.ru';
 
-    public const SCOPES = ['watchfaces.read', 'drafts.write'];
+    public const SCOPES = ['watchfaces.read', 'drafts.write', 'reviews.read', 'reviews.write'];
 
     public const CALLBACK = 'https://chatgpt.com/connector_platform_oauth_redirect';
 
@@ -118,7 +118,9 @@ final class OAuth
 
     public static function eligible(?User $u): bool
     {
-        return $u && ! $u->banned_at && ! $u->developer_banned_at && $u->hasAnyRole(['developer']);
+        return $u && $u->email_verified_at && $u->onboarding_completed
+            && $u->developer_request_status === 'approved' && $u->developer_verified_by_admin
+            && ! $u->banned_at && ! $u->developer_banned_at && $u->hasAnyRole(['developer']);
     }
 
     public function decision(Request $r)
@@ -132,7 +134,9 @@ final class OAuth
 
             return response()->json(['revoked' => true]);
         }
-        abort_unless(self::eligible($u), 403);
+        if (! self::eligible($u)) {
+            return response()->json(['error' => 'developer_not_approved'], 403, ['Cache-Control' => 'no-store']);
+        }
         if ($action === 'account') {
             return response()->json(['account' => $u->email], 200, ['Cache-Control' => 'no-store']);
         }
@@ -148,10 +152,11 @@ final class OAuth
             $params['error'] = 'access_denied';
         } else {
             if ($action === 'read') {
-                if (! in_array('watchfaces.read', explode(' ', $p['scope']), true)) {
+                $read = array_intersect(['watchfaces.read', 'reviews.read'], explode(' ', $p['scope']));
+                if (! $read) {
                     return $this->error('invalid_scope');
                 }
-                $p['scope'] = 'watchfaces.read';
+                $p['scope'] = implode(' ', $read);
             }
             Cache::add($epoch, bin2hex(random_bytes(16)));
             $p['epoch'] = Cache::get($epoch);
@@ -172,7 +177,13 @@ final class OAuth
         }
         $u = User::find($grant['uid']);
 
-        return self::eligible($u) ? $u : null;
+        if (! self::eligible($u)) {
+            Cache::forget('mcp:epoch:'.$grant['uid']);
+
+            return null;
+        }
+
+        return $u;
     }
 
     public static function access(Request $r): ?array

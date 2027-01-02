@@ -49,11 +49,14 @@ class Attachment
             $info = @getimagesize($path);
             $ext = [IMAGETYPE_JPEG => 'jpg', IMAGETYPE_PNG => 'png', IMAGETYPE_WEBP => 'webp'][$info[2] ?? 0] ?? null;
             Problem::check($ext && $info[0] <= 4096 && $info[1] <= 4096 && $info[0] * $info[1] <= 10000000, 'Invalid image or excessive dimensions.');
+            if ($kind === 'screenshot') {
+                Problem::check(in_array($ext, ['jpg', 'png'], true), 'Promo must be PNG or JPG.');
+            }
             if ($kind === 'icon') {
-                Problem::check($ext === 'png' && $info[0] === 512 && $info[1] === 512, 'Use a 512x512 PNG icon.');
+                Problem::check($info[0] === 512 && $info[1] === 512, 'Use a 512x512 PNG, JPG or WebP icon.');
             }
             if (in_array($kind, ['watch_screenshot', 'aod_screenshot'], true)) {
-                Problem::check($ext === 'png' && $info[0] === 450 && $info[1] === 450, 'Use a 450x450 PNG.');
+                Problem::check(in_array($ext, ['png', 'jpg'], true) && $info[0] === 450 && $info[1] === 450, 'Use a 450x450 PNG or JPG.');
             }
             if ($kind !== 'animated_icon') {
                 $image = @imagecreatefromstring(file_get_contents($path));
